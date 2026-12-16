@@ -10,6 +10,14 @@
   approval first and report the denial to the model.
 - Discard plans rejected in Plan mode. Build mode only resumes plans whose
   execution had started.
+- Let the agent read whole files: reads are limited by context size, not 50
+  lines, and say where to continue.
+- Move commands that exceed their time limit to the background instead of ending
+  the turn. `get_process_output` reports the status and waits briefly.
+- Preserve line endings when editing or replacing files, and stop corrupting
+  accents and escapes inside code strings.
+- Use the model chosen with `/model` for Gemini and Anthropic, and route
+  `vendor/model` IDs to OpenRouter.
 
 ## 1.3.4 — 2026-10-30
 

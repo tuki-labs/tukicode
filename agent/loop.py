@@ -16,6 +16,40 @@ except ImportError:
     _NATIVE = False
 
 
+def limit_tool_output(tool_name: str, result, context_window: int) -> str:
+    """Fit a tool result in the conversation without hiding what was omitted.
+
+    File reads stay contiguous, up to about a quarter of the context window,
+    and say where to continue. Other outputs keep a short summary.
+    """
+    output = result.output
+    if not output:
+        return output
+    if tool_name != "read_file":
+        if _NATIVE and hasattr(_native, "smart_truncate"):
+            return _native.smart_truncate(output, 50)
+        lines = output.splitlines()
+        if len(lines) <= 50:
+            return output
+        # Command failures and progress are usually at the end.
+        return "\n".join(lines[:15] + [f"... [{len(lines) - 50} lines omitted] ..."] + lines[-35:])
+
+    budget = max(context_window * 3 // 4, 2000)  # ~3 characters per token
+    if len(output) <= budget:
+        return output
+    kept = output[:budget].split("\n")
+    if len(kept) > 1:
+        kept.pop()  # Drop the partial last line; it is read again on continuation.
+        note = ""
+    else:
+        note = " This line is too long and was cut."
+    start = result.metadata.get("showing_from", 0)
+    total = result.metadata.get("total_lines", "?")
+    next_line = start + len(kept)
+    return "\n".join(kept) + (f"\n\n... (Showing lines {start + 1}-{next_line} of {total}.{note} "
+                              f"Use read_file with start_line={next_line} to continue.)")
+
+
 class AgentLoop:
     def __init__(self, config, llm_client, tool_registry, context, display):
         self.config = config
@@ -259,16 +293,23 @@ class AgentLoop:
                         elif "path" in parsed_tool.args: details = parsed_tool.args["path"]
                         if len(details) > 60: details = details[:57] + "..."
 
+                        tool_timeout = 30.0
+                        if parsed_tool.tool_name == "run_shell":
+                            # run_shell moves slow commands to the background by itself;
+                            # this limit must never win that race.
+                            from tools.shell_tools import foreground_seconds
+                            tool_timeout = foreground_seconds(parsed_tool.args.get("timeout_seconds", 30)) + 15.0
+
                         try:
                             with self.display.show_spinner(f"Executing {parsed_tool.tool_name}", details=details):
                                 loop = asyncio.get_event_loop()
                                 self.turn_tools_started = True
                                 result = await asyncio.wait_for(
                                     loop.run_in_executor(None, self.tool_registry.execute, parsed_tool.tool_name, parsed_tool.args, self.config.agent.risk_level),
-                                    timeout=30.0  # tools síncronas tienen 30s máximo
+                                    timeout=tool_timeout
                                 )
                         except asyncio.TimeoutError:
-                            result_str = f"ERROR: Tool '{parsed_tool.tool_name}' timed out after 30 seconds. Use background=True for long-running processes."
+                            result_str = f"ERROR: Tool '{parsed_tool.tool_name}' timed out after {tool_timeout:.0f} seconds. Use background=True for long-running processes."
                             self.display.show_error(f"Tool '{parsed_tool.tool_name}' timed out.")
                             self.context.add_message("tool", result_str, tool_call_id=parsed_tool.call_id)
                             # A timed-out thread may still be running. Do not retry its side effects.
@@ -279,16 +320,8 @@ class AgentLoop:
                         if result.success and "diff" in result.metadata:
                             self.display.show_diff(result.metadata["diff"])
 
-                        # Context bloat prevention: truncate tool output before saving to context
-                        output_for_context = result.output
-                        if output_for_context:
-                            # Use Rust smart_truncate if available
-                            if _NATIVE and hasattr(_native, 'smart_truncate'):
-                                output_for_context = _native.smart_truncate(output_for_context, 50)
-                            else:
-                                out_lines = output_for_context.splitlines()
-                                if len(out_lines) > 50:
-                                    output_for_context = "\n".join(out_lines[:50]) + f"\n\n... (Truncated {len(out_lines)-50} lines for context limit. If you need more details, use read_file tool or ask the user)."
+                        output_for_context = limit_tool_output(
+                            parsed_tool.tool_name, result, self.context.context_window)
 
                         result_str = f"Success: {result.success}\nOutput:\n{output_for_context}"
                         if result.error:
@@ -296,7 +329,9 @@ class AgentLoop:
 
                         self.context.add_message("tool", result_str, tool_call_id=parsed_tool.call_id)
                         tool_results.append({"tool": parsed_tool.tool_name, "args": parsed_tool.args,
-                                             "success": result.success, "output": output_for_context,
+                                             "success": result.success,
+                                             # Evidence for the step reviewer; full reads would overflow it.
+                                             "output": limit_tool_output("", result, 0),
                                              "error": result.error, "metadata": result.metadata})
 
                     if has_loop_error:
