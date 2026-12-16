@@ -30,7 +30,15 @@ class TukiDisplay:
 
     def _call_ui(self, func, *args):
         if self.app:
-            self.app.call_later(func, *args)
+            from textual.css.query import NoMatches
+
+            def _run():
+                try:
+                    return func(*args)
+                except NoMatches:
+                    return None  # The interface closed before this update ran.
+
+            self.app.call_later(_run)
 
     # =============================
     # 🖥️ CONSOLA EN VIVO (CRÍTICO)
