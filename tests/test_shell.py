@@ -61,3 +61,12 @@ def test_disk_formatting_is_blocked(command):
 def test_ordinary_format_commands_are_allowed(command):
     from tools.shell_tools import is_blocked
     assert not is_blocked(command)
+
+
+@pytest.mark.parametrize("raw,clean", [
+    ("a\r\r\n\rb", "a\nb"), ("a\r\n\r\nb", "a\n\nb"), ("a\r\r\n\r\r\r\n\rb", "a\n\nb"),
+    ("a\nb", "a\nb"), ("10%\r20%", "10%\n20%"),
+])
+def test_terminal_line_breaks_are_not_multiplied(raw, clean):
+    from tools.shell_tools import strip_control_sequences
+    assert strip_control_sequences(raw) == clean
