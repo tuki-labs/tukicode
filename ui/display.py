@@ -131,6 +131,10 @@ class TukiDisplay:
     def show_tool_result(self, tool_name: str, result: ToolResult):
         content = result.output if result.success else result.error
 
+        if self.app and tool_name in ("write_file", "delete_file", "delete_directory",
+                                      "run_shell", "get_process_output"):
+            self._call_ui(self.app.refresh_files)
+
         console_tools = [
             "run_shell", "get_process_output",
             "write_file", "read_file",
@@ -141,7 +145,12 @@ class TukiDisplay:
 
         # 👉 Consola derecha
         if tool_name in console_tools:
-            if content:
+            if tool_name in ("run_shell", "get_process_output"):
+                # Replace the live view; appending would repeat its output.
+                output = "\n".join(part for part in (result.output, result.error) if part)
+                if output:
+                    self.set_console_screen(output)
+            elif content:
                 self.update_console(content)
             return
 
