@@ -305,12 +305,20 @@ def truncate_output(text: str, max_lines: int = 500) -> str:
 # Tools
 # ---------------------------------------------------------------------------
 
-@tool("run_shell", "Executes a command. Use background=True for long-running servers (expo, npm start).", RiskLevel.HIGH)
-def run_shell(command: str, cwd: str = None, timeout_seconds: Union[int, str] = 30, background: bool = False) -> ToolResult:
+MAX_FOREGROUND_SECONDS = 120
+
+
+def foreground_seconds(value) -> int:
+    """Seconds run_shell may wait before moving a command to the background."""
     try:
-        timeout_seconds = int(timeout_seconds)
-    except Exception:
-        timeout_seconds = 30
+        return max(1, min(int(value), MAX_FOREGROUND_SECONDS))
+    except (TypeError, ValueError, OverflowError):
+        return 30
+
+
+@tool("run_shell", "Executes a command. Use background=True for long-running servers (expo, npm start). Commands exceeding timeout_seconds (max 120) continue in the background.", RiskLevel.HIGH)
+def run_shell(command: str, cwd: str = None, timeout_seconds: Union[int, str] = 30, background: bool = False) -> ToolResult:
+    timeout_seconds = foreground_seconds(timeout_seconds)
 
     if isinstance(background, str):
         background = background.lower() == "true"
@@ -381,8 +389,8 @@ def run_shell(command: str, cwd: str = None, timeout_seconds: Union[int, str] = 
         return ToolResult(success=False, output="", error=f"Error starting process: {str(e)}")
 
 
-@tool("get_process_output", "Reads output from a background process.", RiskLevel.MEDIUM)
-def get_process_output(pid: Union[int, str]) -> ToolResult:
+@tool("get_process_output", "Reads status and output of a background process. Waits up to wait_seconds (max 25) for it to finish.", RiskLevel.MEDIUM)
+def get_process_output(pid: Union[int, str], wait_seconds: int = 10) -> ToolResult:
     try:
         pid = int(pid)
     except Exception:
@@ -392,6 +400,14 @@ def get_process_output(pid: Union[int, str]) -> ToolResult:
         return ToolResult(success=False, output="", error=f"No process found with PID {pid}.")
 
     info = _bg_processes[pid]
+    # Waiting here keeps the agent from spending all its turns on instant polls.
+    try:
+        wait_seconds = max(0, min(int(wait_seconds), 25))
+    except (TypeError, ValueError, OverflowError):
+        wait_seconds = 10
+    deadline = time.monotonic() + wait_seconds
+    while info.get("is_pty") and info["process"].isalive() and time.monotonic() < deadline:
+        time.sleep(0.1)
     output = truncate_output(info["stdout"], max_lines=500)
 
     status = "Running"
@@ -411,7 +427,7 @@ def get_process_output(pid: Union[int, str]) -> ToolResult:
 
     return ToolResult(
         success=status == "Running" or exit_code == 0,
-        output=output,
+        output=f"[Status: {status}]\n{output}",
         error=f"Command exited with code {exit_code}." if status == "Finished" and exit_code != 0 else None,
         metadata={"pid": pid, "status": status, "command": info["command"], "exit_code": exit_code},
     )

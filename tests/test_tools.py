@@ -74,3 +74,42 @@ def test_patch_explicit_all_matches(tmp_path):
     f.write_text("A B B", encoding="utf-8")
     assert patch_file(str(f), "B", "X", occurrence=-1).success
     assert f.read_text(encoding="utf-8") == "A X X"
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"])
+def test_edits_preserve_line_endings(tmp_path, eol):
+    f = tmp_path / "f.txt"
+    f.write_bytes(eol.join([b"uno", b"dos", b"tres", b""]))
+    assert patch_file(str(f), "uno\ndos", "canción\nnueva").success
+    assert f.read_bytes() == eol.join(["canción".encode(), b"nueva", b"tres", b""])
+    assert write_file(str(f), "a\nb\n").success
+    assert f.read_bytes() == eol.join([b"a", b"b", b""])
+
+
+def test_patch_selects_occurrence_and_rejects_missing_one(tmp_path):
+    f = tmp_path / "f.txt"
+    f.write_bytes(b"A B B B")
+    assert patch_file(str(f), "B", "X", occurrence=1).success
+    assert f.read_bytes() == b"A B X B"
+    assert not patch_file(str(f), "B", "X", occurrence=5).success
+    assert not patch_file(str(f), "missing", "X").success
+    assert f.read_bytes() == b"A B X B"
+
+
+@pytest.mark.parametrize("content,expected", [
+    ("canción\\nfin", "canción\nfin"),
+    ('print("a\\nb")', 'print("a\\nb")'),
+    ('{"texto":"línea\\notra"}', '{"texto":"línea\\notra"}'),
+    ("a\nb", "a\nb"),
+])
+def test_write_keeps_accents_and_code_escapes(tmp_path, content, expected):
+    f = tmp_path / "new.txt"
+    assert write_file(str(f), content).success
+    assert f.read_bytes() == expected.encode("utf-8")
+
+
+def test_patch_keeps_escape_inside_code(tmp_path):
+    f = tmp_path / "f.py"
+    f.write_bytes(b"x = 1\n")
+    assert patch_file(str(f), "x = 1", 'print("a\\nb")').success
+    assert f.read_bytes() == b'print("a\\nb")\n'
