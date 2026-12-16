@@ -69,3 +69,15 @@ async def test_console_shows_output_while_command_is_running(ui, tmp_path):
         display.show_tool_result("run_shell", result)
         assert await wait_until(pilot, lambda: "second-part" in text_of(console))
         assert text_of(console).count("first-part") == 1
+
+
+@pytest.mark.asyncio
+async def test_updates_arriving_while_the_interface_closes_are_ignored(ui):
+    app, display = ui
+    async with app.run_test(size=(160, 50)) as pilot:
+        # Widgets are removed before timers and queued updates stop.
+        await app.screen.remove_children()
+        app.update_mascot()
+        display.show_tool_result("write_file", ToolResult(True, "written"))
+        display.print("late message")
+        await pilot.pause(0.3)
