@@ -2,7 +2,7 @@
 
 <div align="center">
   <img src="./media/tukilogo.png" alt="TukiCode Logo" width="100"/>
-  <h3>Stable Release v1.3.4</h3>
+  <h3>Stable Release v1.3.5</h3>
   <p>
     <a href="https://github.com/tuki-labs/tukicode/stargazers">
       <img src="https://img.shields.io/github/stars/tuki-labs/tukicode?style=for-the-badge&logo=github&logoColor=white&color=2997ff&labelColor=0d0d0d" alt="Stars"/>

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.5 — 2026-12-16
 
 - Send the system prompt with every request. It was never installed, so models
   worked without instructions and text-based providers did not know the tools.
