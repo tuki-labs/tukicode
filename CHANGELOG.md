@@ -4,6 +4,9 @@
 
 - Retry when the connection to OpenRouter cannot be established, including DNS
   failures, instead of ending the turn.
+- Accept plans returned as a JSON object, a list or a single step. Plan and Build
+  modes failed with models that follow JSON mode strictly.
+- Remove extra blank lines from command output on Windows.
 - Show file changes as a diff instead of an internal object name, and refresh the
   file explorer when the agent creates or removes files.
 - Show command output in the Live Console while the command is running.

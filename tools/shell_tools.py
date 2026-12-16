@@ -282,7 +282,8 @@ def strip_control_sequences(text: str) -> str:
     text = re.sub(r'\x1b\]0;[^\x07]*\x07', '', text)
     text = re.sub(r'\x1b\]0;.*?\\', '', text)
     text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f]', '', text)
-    text = re.sub(r'\r\n', '\n', text)
+    # Windows terminals may surround one line break with extra carriage returns.
+    text = re.sub(r'\r*\n\r*', '\n', text)
     text = re.sub(r'\r', '\n', text)
     return text
 
