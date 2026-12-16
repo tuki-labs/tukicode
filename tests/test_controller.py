@@ -92,3 +92,39 @@ async def test_risk_command_changes_and_saves_limit():
     await TukiApp.handle_command(app, "/risk extreme")
     assert settings.agent.risk_level == "medium"
     settings.save.assert_called_once()
+
+
+def model_controller():
+    from config import Config
+    controller = TukiController.__new__(TukiController)
+    controller.config = Config()
+    controller.config.save = MagicMock()
+    controller.agent_loop = SimpleNamespace()
+    controller.planner = SimpleNamespace()
+    return controller
+
+
+@pytest.mark.parametrize("provider", ["gemini", "anthropic"])
+def test_chosen_cloud_model_is_used_and_saved(provider):
+    controller = model_controller()
+    getattr(controller.config, provider).api_key = "fake-key"
+    client = controller.switch_model(provider, "chosen-model")
+    assert client.model_name == "chosen-model"
+    assert controller.agent_loop.llm_client is client
+    assert getattr(controller.config, provider).model == controller.config.model.name == "chosen-model"
+
+
+def test_failed_switch_keeps_previous_model():
+    controller = model_controller()
+    before = controller.config.model.name
+    with pytest.raises(ValueError):
+        controller.switch_model("anthropic", "chosen-model")
+    assert (controller.config.model.provider, controller.config.model.name) == ("ollama", before)
+
+
+@pytest.mark.parametrize("model,provider", [
+    ("anthropic/claude-sonnet", "openrouter"), ("google/gemini-pro", "openrouter"),
+    ("claude-sonnet", "anthropic"), ("gemini-pro", "gemini"), ("llama3:8b", "ollama"),
+])
+def test_model_name_selects_provider(model, provider):
+    assert model_controller().guess_provider(model) == provider

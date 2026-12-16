@@ -124,10 +124,8 @@ class TukiController:
         from agent.gemini_client import GeminiClient
         from agent.anthropic_client import AnthropicClient
 
-        if model_name:
-            self.config.model.name = model_name
-        self.config.model.provider = provider
-        
+        section = getattr(self.config, provider, None)  # Cloud providers only.
+        model_name = model_name or (section.model if section else self.config.model.name)
         temp = self.config.model.temperature
         max_t = self.config.model.max_tokens
         stream = self.config.agent.stream
@@ -136,25 +134,30 @@ class TukiController:
             if not self.config.gemini.api_key:
                 raise ValueError("Gemini API Key is missing.")
             new_client = GeminiClient(
-                self.config.gemini.model, temp, max_t, stream, self.config.gemini.api_key
+                model_name, temp, max_t, stream, self.config.gemini.api_key
             )
         elif provider == "anthropic":
             if not self.config.anthropic.api_key:
                 raise ValueError("Anthropic API Key is missing.")
             new_client = AnthropicClient(
-                self.config.anthropic.model, temp, max_t, stream, self.config.anthropic.api_key
+                model_name, temp, max_t, stream, self.config.anthropic.api_key
             )
         elif provider == "openrouter":
             if not self.config.openrouter.api_key:
                 raise ValueError("OpenRouter API Key is missing.")
             new_client = OpenRouterClient(
-                self.config.model.name, temp, max_t, stream, self.config.openrouter.api_key
+                model_name, temp, max_t, stream, self.config.openrouter.api_key
             )
         else: # ollama
-            new_client = OllamaClient(self.config.model.name, temp, max_t, stream)
+            new_client = OllamaClient(model_name, temp, max_t, stream)
             # We don't check availability here to avoid blocking UI thread if not async,
             # but usually it's fine.
 
+        # Only adopt the selection once its client could be created.
+        self.config.model.name = model_name
+        self.config.model.provider = provider
+        if section:
+            section.model = model_name
         self.update_client(new_client)
         self.config.save()
         return new_client
@@ -214,7 +217,8 @@ class TukiController:
 
     def guess_provider(self, model_name: str) -> str:
         m = model_name.lower()
+        # OpenRouter IDs such as anthropic/claude-... also contain provider names.
+        if "/" in m and not m.startswith("models/"): return "openrouter"
         if "gemini" in m: return "gemini"
         if "claude" in m or "anthropic" in m: return "anthropic"
-        if "/" in m: return "openrouter" 
         return "ollama"
