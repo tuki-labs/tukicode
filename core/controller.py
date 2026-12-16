@@ -77,15 +77,17 @@ class TukiController:
                  self.display.print("Starting execution...")
                  await self.executor.execute_plan()
             else:
-                 self.planner_state.state["status"] = "idle"
-                 self.planner_state.save()
+                 self.planner_state.clear()
+                 self.display.print("Plan discarded.")
         except Exception as e:
             self._handle_error(e)
 
     async def _run_build(self, text: str):
         try:
-            pending = self.planner_state.get_pending_steps()
-            if not pending:
+            # Resume only plans whose execution was started. A rejected or never
+            # confirmed plan may remain on disk and must not run here.
+            started = self.planner_state.state["status"] in ("building", "paused", "blocked")
+            if not started or not self.planner_state.get_pending_steps():
                 plan = await self.planner.generate_plan(text, str(Path.cwd()))
                 self.planner_state.set_plan(plan)
 

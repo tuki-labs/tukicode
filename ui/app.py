@@ -289,6 +289,7 @@ class TukiApp(App):
 [bold magenta]/model[/bold magenta]                  → Open model selection menu
 [bold magenta]/model[/bold magenta] [dim]<name>[/dim]          → Switch directly to a model
 [bold magenta]/autonomy[/bold magenta] [dim][low|medium|high][/dim]→ Set confirmation level
+[bold magenta]/risk[/bold magenta] [dim][low|medium|high][/dim]    → Set the highest tool risk allowed
 [bold magenta]/history[/bold magenta]                → Show past sessions
 [bold magenta]/clear[/bold magenta]                  → Clear chat log
 [bold magenta]/copy[/bold magenta]                   → Copy last code block
@@ -328,6 +329,17 @@ class TukiApp(App):
                     self.update_status()
                 else:
                     self.add_message("error", "Invalid autonomy level. Use: low / medium / high")
+        elif cmd == "/risk":
+            if not args:
+                current = self.controller.config.agent.risk_level
+                self.add_message("system", f"Current risk limit: [bold]{current}[/bold]  (options: low / medium / high)")
+            elif args[0].lower() in ["low", "medium", "high"]:
+                level = args[0].lower()
+                self.controller.config.agent.risk_level = level
+                self.controller.config.save()
+                self.add_message("system", f"Risk limit → [bold]{level}[/bold]")
+            else:
+                self.add_message("error", "Invalid risk level. Use: low / medium / high")
         elif cmd == "/history":
             self.show_history()
         else:
@@ -337,6 +349,7 @@ class TukiApp(App):
         "/setup":    "→ Open configuration wizard",
         "/model":    "→ Switch AI model",
         "/autonomy": "→ Set autonomy    [low|medium|high]",
+        "/risk":     "→ Set risk limit  [low|medium|high]",
         "/history":  "→ Show past sessions",
         "/clear":    "→ Clear chat log",
         "/copy":     "→ Copy last code block",

@@ -1,5 +1,6 @@
 import json
 import pathlib
+import re
 from typing import List, Dict
 import sys
 
@@ -14,7 +15,13 @@ try:
 except ImportError:
     HAS_NATIVE = False
 
-def build_system_prompt(config, tool_registry) -> str:
+NATIVE_TOOL_RULES = "When you decide to use a tool, call it through the native tool-calling interface. Do not write tool calls as text."
+TEXT_TOOL_RULES = """When you decide to use a tool, provide ONLY a valid JSON object in a markdown code block:
+```json
+{"tool": "tool_name", "args": {"arg1": "value"}}
+```"""
+
+def build_system_prompt(config, tool_registry, native_tools: bool = False) -> str:
     prompt_path = get_base_dir() / "prompts" / "system_prompt.json"
     if not prompt_path.exists():
         return "Eres TukiCode, un agente local."
@@ -26,7 +33,13 @@ def build_system_prompt(config, tool_registry) -> str:
     
     # Obtener el esquema de herramientas
     schema = tool_registry.get_schema()
-    schema_str = json.dumps(schema, indent=2, ensure_ascii=False)
+    if native_tools:
+        # Full schemas already travel in the request's "tools" field.
+        schema_str = ", ".join(t["name"] for t in schema)
+    else:
+        schema_str = "\n".join(json.dumps(
+            {key: t[key] for key in ("name", "description", "parameters", "risk_level")},
+            ensure_ascii=False) for t in schema)
     
     # Detección de entorno
     import platform
@@ -67,7 +80,7 @@ def build_system_prompt(config, tool_registry) -> str:
             pass
 
     # Rellenar el template
-    full_prompt = template.format(
+    values = dict(
         os_name=os_name,
         shell_name=shell_name,
         os_rules=os_rules,
@@ -75,8 +88,11 @@ def build_system_prompt(config, tool_registry) -> str:
         home=home,
         autonomy_level=config.agent.autonomy_level,
         project_tree=project_tree,
-        tools=schema_str
+        tools=schema_str,
+        tool_rules=NATIVE_TOOL_RULES if native_tools else TEXT_TOOL_RULES,
     )
+    # Replace known placeholders only: the template and values may contain JSON braces.
+    full_prompt = re.sub(r"\{(\w+)\}", lambda m: str(values.get(m.group(1), m.group(0))), template)
     
     return full_prompt
 

@@ -35,7 +35,7 @@ class ModelConfig:
 # Config for Agent autonomy
 @dataclass
 class AgentConfig:
-    risk_level: str = "medium"
+    risk_level: str = "high"  # Tools above this level are blocked; autonomy_level controls confirmations
     autonomy_level: str = "low"
     language: str = "es"
     think_aloud: bool = True

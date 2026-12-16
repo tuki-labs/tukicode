@@ -5,6 +5,8 @@ import asyncio
 import re
 from typing import Generator, List, Union
 
+from .context import tool_results_as_user
+
 class OpenRouterError(Exception):
     pass
 
@@ -54,7 +56,7 @@ class OpenRouterClient:
         """Construye el payload evitando tools en modelos que no las soportan."""
         payload = {
             "model": self.model_name,
-            "messages": messages,
+            "messages": tool_results_as_user(messages),
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }
