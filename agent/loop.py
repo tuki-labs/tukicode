@@ -442,9 +442,11 @@ class AgentLoop:
         else:
             c.execute("INSERT INTO history (date, title, model, tokens, content) VALUES (?, ?, ?, ?, ?)",
                       (date_str, title, self.llm_client.model_name, self.context.token_count, content_json))
+            session_id = c.lastrowid
         
         conn.commit()
         conn.close()
+        return session_id
 
     def load_history(self, db_path: str, session_id: int):
         if not Path(db_path).exists():

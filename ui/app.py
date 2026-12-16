@@ -102,7 +102,6 @@ class TukiApp(App):
         background: #1a1a2a;
         color: #ff00ff;
         padding: 0 1;
-        border-bottom: solid #333;
         text-align: center;
         height: 1;
     }
@@ -516,10 +515,16 @@ class TukiApp(App):
             log.write(renderable)
         elif role == "error":
             log.write(f"\n[bold red]Error:[/bold red] {text}")
+        elif role == "system" and not isinstance(text, str):
+            log.write(renderable)  # Diffs and other Rich objects.
         elif role == "system":
             log.write(f"\n[dim italic] {text} [/dim italic]")
         
         self.update_status()
+
+    def refresh_files(self) -> None:
+        """Show files created or removed by the agent, keeping open folders open."""
+        self.query_one("#file-explorer", DirectoryTree).reload()
 
     def set_thinking(self, text: str, visible: bool):
         panel = self.query_one("#thinking-panel")

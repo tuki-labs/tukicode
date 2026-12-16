@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Retry when the connection to OpenRouter cannot be established, including DNS
+  failures, instead of ending the turn.
+- Show file changes as a diff instead of an internal object name, and refresh the
+  file explorer when the agent creates or removes files.
+- Show command output in the Live Console while the command is running.
+- Fix `tuki models` and the list of local Ollama models in `/model`.
+- Save each session once when leaving with `/exit`.
+- Block the disk formatting tool without blocking commands such as
+  `npm run format`.
+
 ## 1.3.5 — 2026-12-16
 
 - Send the system prompt with every request. It was never installed, so models

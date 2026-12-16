@@ -43,3 +43,32 @@ async def test_non_json_error_does_not_dump_html():
         assert "<html>" not in str(failure.value)
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures,calls_expected", [(2, 3), (99, 5)])
+async def test_stream_retries_when_connection_cannot_be_established(monkeypatch, failures, calls_expected):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr("agent.openrouter_client.asyncio.sleep", AsyncMock())
+    calls = []
+    def handler(request):
+        calls.append(request)
+        if len(calls) <= failures:
+            raise httpx.ConnectError("[Errno 11001] getaddrinfo failed", request=request)
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"Hello"}}]}\n\ndata: [DONE]\n\n')
+    client = OpenRouterClient("vendor/model", 0, 20, True, "fake-key")
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    received = []
+    try:
+        if failures > 5:
+            with pytest.raises(OpenRouterError, match="Check your internet connection"):
+                async for chunk in client.chat_stream([]):
+                    received.append(chunk)
+        else:
+            async for chunk in client.chat_stream([]):
+                received.append(chunk)
+            assert received == ["Hello"]
+        assert len(calls) == calls_expected
+    finally:
+        await client.close()

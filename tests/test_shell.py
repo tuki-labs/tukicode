@@ -42,3 +42,22 @@ def test_background_failure_is_not_reported_as_success(tmp_path):
         if info["process"].isalive():
             info["process"].terminate()
         info["process"].close()
+
+
+@pytest.mark.parametrize("command", [
+    "format c:", "FORMAT D: /q", "echo y|format e:", "cmd /c format c:", 'cmd.exe /q /c "format c:"',
+    r"C:\Windows\System32\format.com c:", "format %SystemDrive%", "call format d:", "runas format c:",
+    "powershell Format-Volume -DriveLetter D", "diskpart",
+])
+def test_disk_formatting_is_blocked(command):
+    from tools.shell_tools import is_blocked
+    assert is_blocked(command)
+
+
+@pytest.mark.parametrize("command", [
+    "npm run format", "npx prettier --format json", "git log --format=%h", "python format.py",
+    "dotnet format", "ruff check . && npm run format -- src", "echo information",
+])
+def test_ordinary_format_commands_are_allowed(command):
+    from tools.shell_tools import is_blocked
+    assert not is_blocked(command)

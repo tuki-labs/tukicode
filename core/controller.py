@@ -28,6 +28,10 @@ class TukiController:
         self.planner = Planner(client, display)
         self.executor = Executor(self.agent_loop, self.planner_state, display, config=config)
 
+        # Background output reaches the live console through this display.
+        from tools.shell_tools import set_display
+        set_display(display)
+
         self.mode = "chat" # default mode
 
     def set_mode(self, mode: str):
@@ -172,7 +176,8 @@ class TukiController:
         """Saves the current conversation to history."""
         from config import get_app_dir
         db_path = get_app_dir() / "data" / "history.db"
-        self.agent_loop.save_to_history(str(db_path), session_id=self.session_id)
+        # Remember the row so saving again updates it instead of duplicating it.
+        self.session_id = self.agent_loop.save_to_history(str(db_path), session_id=self.session_id)
 
     def save_setup(self, provider: str, model_name: str, api_key: str):
         from agent.onboarding import configured_copy
@@ -210,7 +215,7 @@ class TukiController:
         try:
             import ollama
             for m in ollama.list().get('models', []):
-                models["ollama"].append(m['name'])
+                models["ollama"].append(m.get('model') or m['name'])
         except Exception:
             pass
         return models

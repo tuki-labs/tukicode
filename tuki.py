@@ -320,28 +320,30 @@ def list_models():
     config = load_config()
     display = TukiDisplay()
     
-    # 1. Local Ollama Models
-    ollama_client = OllamaClient(config.model.name, 0, 0, False)
-    display.console.print("\n[bold cyan]─── Local Ollama Models ───[/bold cyan]")
-    if ollama_client.is_available():
-        models = ollama_client.list_models()
-        if not models:
-            display.console.print("[dim]  No local models found.[/dim]")
-        for m in models:
-            # Marcamos como activo solo si OpenRouter está desactivado y el nombre coincide
-            is_active = (m == config.model.name and not config.openrouter.enabled)
-            prefix = "✅ " if is_active else "   "
-            display.console.print(f"{prefix}{m}")
-    else:
-        display.console.print("[yellow]  Ollama is not available (not running).[/yellow]")
+    async def local_models():
+        client = OllamaClient(config.model.name, 0, 0, False)
+        return await client.list_models() if await client.is_available() else None
 
-    # 2. Cloud Model (OpenRouter)
-    if config.openrouter.enabled:
-        display.console.print("\n[bold cyan]─── Cloud Model (OpenRouter) ───[/bold cyan]")
-        display.console.print(f"✅ {config.model.name} [dim](Active)[/dim]")
-    elif config.openrouter.api_key:
-        display.console.print("\n[bold cyan]─── Cloud Model (OpenRouter) ───[/bold cyan]")
-        display.console.print(f"   {config.model.name} [dim](Inactive - using Ollama)[/dim]")
+    active = (config.model.provider, config.model.name)
+
+    display.console.print("\n[bold cyan]─── Local Ollama Models ───[/bold cyan]")
+    models = asyncio.run(local_models())
+    if models is None:
+        display.console.print("[yellow]  Ollama is not available (not running).[/yellow]")
+    elif not models:
+        display.console.print("[dim]  No local models found.[/dim]")
+    for m in models or []:
+        display.console.print(f"{'✅ ' if active == ('ollama', m) else '   '}{m}", highlight=False)
+
+    for provider, label in (("openrouter", "OpenRouter"), ("gemini", "Gemini"), ("anthropic", "Anthropic")):
+        section = getattr(config, provider)
+        if provider != config.model.provider and not section.api_key:
+            continue
+        is_active = provider == config.model.provider
+        name = config.model.name if is_active else section.model
+        display.console.print(f"\n[bold cyan]─── Cloud Model ({label}) ───[/bold cyan]")
+        display.console.print(f"{'✅ ' if is_active else '   '}{name} [dim]({'Active' if is_active else 'Inactive'})[/dim]",
+                              highlight=False)
 
 def main():
     app()

@@ -285,6 +285,18 @@ class OpenRouterClient:
                         f"Connection reset by server after {MAX_RETRIES} attempts."
                     )
 
+                except httpx.ConnectError as e:
+                    # Includes DNS failures. The request never reached the service,
+                    # so nothing was generated and retrying is safe.
+                    self._consecutive_errors += 1
+                    if attempt < MAX_RETRIES - 1:
+                        await asyncio.sleep(self._get_retry_delay(attempt))
+                        continue
+                    raise OpenRouterError(
+                        f"Could not connect to OpenRouter after {MAX_RETRIES} attempts. "
+                        f"Check your internet connection. ({e})"
+                    )
+
                 except httpx.ConnectTimeout:
                     self._consecutive_errors += 1
                     if attempt < MAX_RETRIES - 1:
