@@ -137,7 +137,7 @@ El agente recibe tu mensaje y entra directamente al loop ReAct. Piensa, llama he
 | `/setup` | Abre el asistente de configuracion dentro del chat |
 | `/model` | Cambia el modelo de IA |
 | `/autonomy [low\|medium\|high]` | Controla la frecuencia con la que el agente pide confirmacion |
-| `/risk [low\|medium\|high]` | Ajusta la sensibilidad de riesgo para la ejecucion de herramientas |
+| `/risk [low\|medium\|high]` | Fija el riesgo maximo permitido (por defecto `high`; escribir archivos y ejecutar comandos requiere `high`) |
 | `/copy [n]` | Copia el bloque de codigo `n` de la ultima respuesta |
 | `/history` | Muestra las sesiones recientes |
 | `/clear` | Limpia el registro del chat |

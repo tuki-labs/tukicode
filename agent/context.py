@@ -46,6 +46,19 @@ def estimate_tokens(text: str) -> int:
         return int(total_chars / 4.0)
 
 
+def tool_results_as_user(messages: List[Dict[str, Any]], keep_native: bool = True) -> List[Dict[str, Any]]:
+    """Present text-based tool observations as user messages.
+
+    Chat APIs reject "tool" messages that answer no native call, and models
+    without tool support may silently drop them. Native results are kept.
+    """
+    return [
+        {"role": "user", "content": f"[TOOL RESULT]\n{m.get('content') or ''}"}
+        if m["role"] == "tool" and not (keep_native and m.get("tool_call_id")) else m
+        for m in messages
+    ]
+
+
 class ConversationContext:
     def __init__(self, context_window: int):
         self.messages: List[Dict[str, str]] = []
@@ -57,6 +70,15 @@ class ConversationContext:
         msg.update(kwargs)
         self.messages.append(msg)
         self.token_count += estimate_tokens(content or "")
+
+    def set_system_prompt(self, content: str):
+        """Install or replace the leading system prompt, keeping the conversation."""
+        if self.messages and self.messages[0]["role"] == "system":
+            self.token_count -= estimate_tokens(self.messages[0].get("content") or "")
+            self.messages[0] = {"role": "system", "content": content}
+        else:
+            self.messages.insert(0, {"role": "system", "content": content})
+        self.token_count += estimate_tokens(content)
 
     def get_messages(self) -> List[Dict[str, str]]:
         return self.messages

@@ -152,7 +152,7 @@ The agent receives your message and enters the ReAct loop directly. It thinks, c
 | `/setup` | Open configuration wizard inside the chat |
 | `/model` | Switch AI model |
 | `/autonomy [low\|medium\|high]` | Control how often the agent asks for confirmation |
-| `/risk [low\|medium\|high]` | Adjust risk sensitivity for tool execution |
+| `/risk [low\|medium\|high]` | Set the highest tool risk allowed (default `high`; writing files and running commands need `high`) |
 | `/copy [n]` | Copy code block `n` from the last response |
 | `/history` | Show recent sessions |
 | `/clear` | Clear the chat log |

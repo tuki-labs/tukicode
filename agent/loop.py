@@ -26,11 +26,14 @@ class AgentLoop:
         self._stop_requested = False
         self._cached_native_tools = None
 
-    def start_session(self):
+    async def _refresh_system_prompt(self):
+        """Install current instructions, also after /model, /autonomy or a resumed session."""
         from .prompts import build_system_prompt
-        sys_prompt = build_system_prompt(self.config, self.tool_registry)
-        self.context.clear()
-        self.context.add_message("system", sys_prompt)
+        # The project tree touches the disk; keep it off the UI event loop.
+        sys_prompt = await asyncio.to_thread(
+            build_system_prompt, self.config, self.tool_registry,
+            getattr(self.llm_client, "supports_tool_calling", False))
+        self.context.set_system_prompt(sys_prompt)
 
     def _get_native_tools(self):
         if self._cached_native_tools is not None:
@@ -49,6 +52,7 @@ class AgentLoop:
         return native_tools
 
     async def run_turn(self, user_message: str) -> str:
+        await self._refresh_system_prompt()
         self.context.add_message("user", user_message)
         self._turn_confirmed = False
         tool_results = []
@@ -204,6 +208,20 @@ class AgentLoop:
                         if tool_item:
                             from tools.base import BaseTool
                             tool_risk = tool_item.risk_level if isinstance(tool_item, BaseTool) else getattr(tool_item, "__tool_risk__")
+                            risk_limit = RiskLevel.from_string(self.config.agent.risk_level)
+                            if tool_risk.value > risk_limit.value:
+                                # Report the denial as this call's result: asking for approval
+                                # would be pointless, and raising would leave the call unanswered.
+                                error = (f"Permission denied: '{parsed_tool.tool_name}' requires risk "
+                                         f"{tool_risk.name}, current limit is {risk_limit.name}. It was not executed. "
+                                         f"Only the user can raise the limit, with /risk {tool_risk.name.lower()}.")
+                                self.display.show_error(error)
+                                self.context.add_message("tool", f"Success: False\nError:\n{error}",
+                                                         tool_call_id=parsed_tool.call_id)
+                                tool_results.append({"tool": parsed_tool.tool_name, "args": parsed_tool.args,
+                                                     "success": False, "output": "", "error": error, "metadata": {}})
+                                continue
+
                             autonomy = self.config.agent.autonomy_level.lower()
                             should_prompt = True
 

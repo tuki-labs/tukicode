@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Send the system prompt with every request. It was never installed, so models
+  worked without instructions and text-based providers did not know the tools.
+- Allow high-risk tools by default, still subject to confirmation, so writing
+  files and running commands works. Saved configurations keep their limit; add
+  the documented `/risk` command to change it. Blocked tools no longer ask for
+  approval first and report the denial to the model.
+- Discard plans rejected in Plan mode. Build mode only resumes plans whose
+  execution had started.
+
 ## 1.3.4 — 2026-10-30
 
 - Guide first-time users through setup; incomplete setup is requested again.
