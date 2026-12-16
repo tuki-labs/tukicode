@@ -1,6 +1,8 @@
 from ollama import AsyncClient
 from typing import Generator, List, Union, AsyncGenerator
 
+from .context import tool_results_as_user
+
 class OllamaNotAvailableError(Exception):
     pass
 
@@ -22,11 +24,15 @@ class OllamaClient:
         base_name = self.model_name.split(":")[0]
         return base_name in supported_models
 
+    def _prepare_messages(self, messages: List[dict]) -> List[dict]:
+        # Ollama results carry no call id, so keep them only for tool-capable models.
+        return messages if self.supports_tool_calling else tool_results_as_user(messages, keep_native=False)
+
     async def chat(self, messages: List[dict], tools: List[dict] = None, response_format: dict = None) -> dict:
         try:
             kwargs = {
                 "model": self.model_name,
-                "messages": messages,
+                "messages": self._prepare_messages(messages),
                 "options": {
                     "temperature": self.temperature,
                     "num_predict": self.max_tokens
@@ -48,7 +54,7 @@ class OllamaClient:
         try:
             kwargs = {
                 "model": self.model_name,
-                "messages": messages,
+                "messages": self._prepare_messages(messages),
                 "stream": True,
                 "options": {
                     "temperature": self.temperature,

@@ -5,7 +5,8 @@ max_tokens = 4096
 context_window = 32768
 
 [agent]
-risk_level = "medium"  # low | medium | high
+risk_level = "high"  # low | medium | high: tools above this level are blocked (writing and shell need high)
+autonomy_level = "low"  # low | medium | high: low confirms every medium or high risk action
 language = "es"
 think_aloud = true
 stream = true
