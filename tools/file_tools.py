@@ -1,6 +1,7 @@
 import os
 import difflib
 import pathlib
+import re
 from .base import tool, ToolResult, RiskLevel
 from .registry import registry
 
@@ -22,6 +23,30 @@ else:
         "android", "ios", "Pods", ".pytest_cache",
         "tukicode.egg-info", ".tox", ".mypy_cache",
     }
+
+def _unescape_whole_file(content: str) -> str:
+    """Repair a file sent on one line with literal \\n separators.
+
+    Escapes that only occur inside quoted strings are legitimate code or JSON.
+    Other characters, such as accents, are left untouched.
+    """
+    if "\n" in content or "\\n" not in content:
+        return content
+    outside = re.sub(r"""(?<!\\)"(?:\\.|[^"\\])*"|(?<!\\)'(?:\\.|[^'\\])*'""", "", content)
+    if "\\n" not in outside:
+        return content
+    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "'": "'", "\\": "\\"}
+    return re.sub(r"\\(.)", lambda m: escapes.get(m.group(1), m.group(0)), content)
+
+
+def _read_exact(p: pathlib.Path) -> str:
+    """Read text without translating line endings."""
+    return p.read_bytes().decode("utf-8")
+
+
+def _with_newlines(text: str, newline: str) -> str:
+    return text.replace("\r\n", "\n").replace("\n", newline)
+
 
 @tool("read_file", "Reads the content of a file. For large files, only reads first 1000 lines.", RiskLevel.MEDIUM)
 def read_file(path: str, max_lines: int = 1000, start_line: int = 0) -> ToolResult:
@@ -95,15 +120,16 @@ def write_file(path: str, content: str, create_dirs: bool = True) -> ToolResult:
         p.parent.mkdir(parents=True, exist_ok=True)
     
     try:
-        # Safeguard: If the model sent literal \n strings instead of real newlines
-        if "\\n" in content and "\n" not in content:
-            try:
-                # Unescape \n, \t, etc.
-                content = content.encode('utf-8').decode('unicode_escape')
-            except:
-                pass
-
-        p.write_text(content, encoding="utf-8")
+        content = _unescape_whole_file(content)
+        if p.is_file():
+            # Keep the line endings of the file being replaced.
+            existing = p.read_bytes()
+            if b"\n" in existing:
+                content = _with_newlines(content, "\r\n" if b"\r\n" in existing else "\n")
+        elif p.suffix.lower() in (".bat", ".cmd"):
+            content = _with_newlines(content, "\r\n")  # cmd.exe needs CRLF.
+        # Bytes avoid Windows turning every LF into CRLF.
+        p.write_bytes(content.encode("utf-8"))
         return ToolResult(success=True, output=f"File '{p}' successfully written.")
     except Exception as e:
         return ToolResult(success=False, output="", error=f"Error writing file: {str(e)}")
@@ -123,16 +149,22 @@ def patch_file(path: str, old_str: str, new_str: str, occurrence: int = 0) -> To
     if not old_str or occurrence < -1:
         return ToolResult(success=False, output="", error="Invalid patch target or occurrence.")
     try:
-        count = p.read_text(encoding="utf-8").count(old_str)
+        content = _read_exact(p)
     except Exception as e:
         return ToolResult(success=False, output="", error=f"Error reading file: {e}")
+    # The model sees and sends LF; match it against either line ending.
+    pattern = r"\r?\n".join(re.escape(part) for part in _with_newlines(old_str, "\n").split("\n"))
+    matches = list(re.finditer(pattern, content))
+    count = len(matches)
+    new_str = _with_newlines(new_str, "\r\n" if "\r\n" in content else "\n")
     if occurrence == 0 and count > 1:
         return ToolResult(success=False, output="", error="Ambiguity: old_str matches multiple locations. Narrow old_str or explicitly select an occurrence.")
 
     # Strategy 1: Rust native diff engine
-    if _NATIVE and hasattr(_native, 'apply_patch'):
+    exact = {match.group() for match in matches}
+    if _NATIVE and hasattr(_native, 'apply_patch') and len(exact) == 1:
         try:
-            diff = _native.apply_patch(str(p), old_str, new_str, occurrence)
+            diff = _native.apply_patch(str(p), exact.pop(), new_str, occurrence)
             return ToolResult(
                 success=True,
                 output=f"File '{p}' successfully modified.",
@@ -146,29 +178,18 @@ def patch_file(path: str, old_str: str, new_str: str, occurrence: int = 0) -> To
 
     # Strategy 2: Pure Python fallback
     try:
-        content = p.read_text(encoding="utf-8")
-        count = content.count(old_str)
         if count == 0:
             return ToolResult(success=False, output="", error="The string 'old_str' was not found in the file.")
         
-        if "\\n" in new_str and "\n" not in new_str:
-            try:
-                new_str = new_str.encode('utf-8').decode('unicode_escape')
-            except:
-                pass
-
-        if occurrence == -1:
-            new_content = content.replace(old_str, new_str)
-        elif occurrence == 0:
-            new_content = content.replace(old_str, new_str, 1)
-        else:
-            # Replace Nth occurrence manually
-            parts = content.split(old_str)
-            if occurrence >= len(parts) - 1:
-                return ToolResult(success=False, output="", error=f"Requested occurrence {occurrence} but only {count} found.")
-            new_content = old_str.join(parts[:occurrence + 1]) + new_str + old_str.join(parts[occurrence + 1:])
-
-        p.write_text(new_content, encoding="utf-8")
+        if occurrence >= count:
+            return ToolResult(success=False, output="", error=f"Requested occurrence {occurrence} but only {count} found.")
+        selected = matches if occurrence == -1 else [matches[occurrence]]
+        pieces, position = [], 0
+        for match in selected:
+            pieces += [content[position:match.start()], new_str]
+            position = match.end()
+        new_content = "".join(pieces) + content[position:]
+        p.write_bytes(new_content.encode("utf-8"))
         
         diff = "\n".join(difflib.unified_diff(
             content.splitlines(),

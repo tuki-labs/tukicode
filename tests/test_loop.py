@@ -1,4 +1,6 @@
 import asyncio
+import json
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -134,3 +136,82 @@ def test_tool_schema_preserves_types_and_optional_arguments(loop):
     assert parameters["properties"]["enabled"]["type"] == "boolean"
     assert parameters["properties"]["count"]["type"] == "integer"
     assert parameters["required"] == ["path"]
+
+
+def test_long_file_can_be_read_completely_in_parts(tmp_path):
+    from agent.loop import limit_tool_output
+    from tools.file_tools import read_file
+    f = tmp_path / "long.txt"
+    f.write_text("\n".join(f"marker-{i}-" + "x" * 40 for i in range(2500)), encoding="utf-8")
+    start, seen, calls = 0, [], 0
+    while start < 2500:
+        shown = limit_tool_output("read_file", read_file(str(f), start_line=start), 32768)
+        assert len(shown) < 32768
+        found = [int(n) for n in re.findall(r"marker-(\d+)-", shown)]
+        seen += found
+        follow_up = re.search(r"start_line=(\d+) to continue", shown)
+        calls += 1
+        start = int(follow_up.group(1)) if follow_up else 2500
+    assert seen == list(range(2500)) and calls < 10
+
+
+def test_oversized_line_still_advances():
+    from agent.loop import limit_tool_output
+    result = ToolResult(True, "x" * 50000, metadata={"showing_from": 4, "total_lines": 9})
+    shown = limit_tool_output("read_file", result, 1000)
+    assert "line is too long" in shown and "start_line=5" in shown
+
+
+@pytest.mark.asyncio
+async def test_compression_keeps_tool_results_with_their_call():
+    context = ConversationContext(10)
+    context.messages = [{"role": "system", "content": "s"}] + [
+        {"role": "user", "content": "long text " * 20}, {"role": "assistant", "content": "a"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": str(i)} for i in range(5)]},
+        *[{"role": "tool", "content": "r", "tool_call_id": str(i)} for i in range(5)]]
+    context.token_count = 100
+    client = SimpleNamespace(chat=AsyncMock(return_value="summary"))
+    await context.compress_if_needed(client)
+    assert [m["role"] for m in context.messages] == ["system", "system", "assistant"] + ["tool"] * 5
+
+
+@pytest.mark.asyncio
+async def test_slow_command_moves_to_background_without_ending_turn(loop, tmp_path):
+    import sys, subprocess, shlex
+    from tools.shell_tools import _bg_processes, get_process_output
+    args = [sys.executable, "-c", "import time; time.sleep(3); print('finished-ok')"]
+    command = subprocess.list2cmdline(args) if sys.platform == "win32" else shlex.join(args)
+    call = {"choices": [{"message": {"content": None, "tool_calls": [{"id": "c", "function": {
+        "name": "run_shell", "arguments": json.dumps({"command": command, "timeout_seconds": 1})}}]}}]}
+    loop.tool_registry = default_registry
+    loop.config.agent.risk_level = "high"
+    loop._chat_and_stream = AsyncMock(side_effect=[call, "Done"])
+    result = await loop.run_turn("install")
+    assert result.status == "finished"
+    pid = result.tool_results[0]["metadata"]["pid"]
+    try:
+        observation = get_process_output(pid, wait_seconds=20)  # One call waits for the end.
+        assert "[Status: Finished]" in observation.output and "finished-ok" in observation.output
+    finally:
+        _bg_processes.pop(pid)["process"].close()
+
+
+@pytest.mark.asyncio
+async def test_loop_waits_longer_than_the_command_limit(loop, monkeypatch):
+    waits, original = [], asyncio.wait_for
+    async def wait_for(awaitable, timeout):
+        waits.append(timeout)
+        return await original(awaitable, timeout)
+    monkeypatch.setattr("agent.loop.asyncio.wait_for", wait_for)
+    @tool("run_shell", "fake", RiskLevel.HIGH)
+    def run_shell(command: str, timeout_seconds: int = 30):
+        return ToolResult(True, "ok")
+    loop.tool_registry.register(run_shell)
+    loop.config.agent.risk_level = "high"
+    def call(args):
+        return {"choices": [{"message": {"content": None, "tool_calls": [
+            {"id": "c", "function": {"name": "run_shell", "arguments": json.dumps(args)}}]}}]}
+    loop._chat_and_stream = AsyncMock(side_effect=[
+        call({"command": "a"}), call({"command": "b", "timeout_seconds": 9999}), "Done"])
+    await loop.run_turn("go")
+    assert [w for w in waits if w != 90.0] == [45.0, 135.0]

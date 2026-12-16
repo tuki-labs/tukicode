@@ -104,8 +104,14 @@ class ConversationContext:
             return # Not enough context to compress
             
         sys_msg = self.messages[0]
-        to_compress = self.messages[1:-4]
-        keep = self.messages[-4:]
+        # Never separate tool results from the call they answer: APIs reject them.
+        split = len(self.messages) - 4
+        while split > 1 and self.messages[split]["role"] == "tool":
+            split -= 1
+        if split <= 1:
+            return
+        to_compress = self.messages[1:split]
+        keep = self.messages[split:]
         
         prompt = build_compression_prompt(to_compress)
         
