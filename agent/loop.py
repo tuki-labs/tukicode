@@ -6,6 +6,7 @@ from .parser import parse_response, ToolCall, FinalResponse, extract_thinking
 from tools.base import RiskLevel
 from .result import TurnResult
 import json
+from rich.text import Text
 
 # ── tuki_native: Rust-accelerated token estimation ──────────────────────────
 try:
@@ -267,14 +268,20 @@ class AgentLoop:
                                     should_prompt = False
 
                             if should_prompt and tool_risk.value >= RiskLevel.MEDIUM.value:
-                                details = ""
-                                if "command" in parsed_tool.args: details = f"Command: [yellow]{parsed_tool.args['command']}[/yellow]"
-                                elif "path" in parsed_tool.args: details = f"Path: [yellow]{parsed_tool.args['path']}[/yellow]"
+                                # Text, not markup: the user must see exactly what will run.
+                                details = ()
+                                if "command" in parsed_tool.args: details = ("Command: ", (str(parsed_tool.args['command']), "yellow"))
+                                elif "path" in parsed_tool.args: details = ("Path: ", (str(parsed_tool.args['path']), "yellow"))
                                 elif "content" in parsed_tool.args:
-                                    snippet = parsed_tool.args['content'][:50] + "..." if len(parsed_tool.args['content']) > 50 else parsed_tool.args['content']
-                                    details = f"Content: [yellow]{snippet}[/yellow]"
+                                    content = str(parsed_tool.args['content'])
+                                    snippet = content[:50] + "..." if len(content) > 50 else content
+                                    details = ("Content: ", (snippet, "yellow"))
 
-                                msg = f"[bold yellow]Security Check[/bold yellow]\nAction: [cyan]{parsed_tool.tool_name}[/cyan]\nRisk: [yellow]{tool_risk.name}[/yellow]\n{details}\n¿Permitir ejecución?"
+                                msg = Text.assemble(
+                                    ("Security Check", "bold yellow"),
+                                    "\nAction: ", (parsed_tool.tool_name, "cyan"),
+                                    "\nRisk: ", (tool_risk.name, "yellow"),
+                                    "\n", *details, "\n¿Permitir ejecución?")
 
                                 if hasattr(self.display, "confirm_async"):
                                     confirmed = await self.display.confirm_async(msg)

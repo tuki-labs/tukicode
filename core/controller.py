@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+from rich.text import Text
 
 class TukiController:
     """
@@ -70,7 +71,7 @@ class TukiController:
             self.planner_state.set_plan(plan)
             
             plan_str = "\n".join([f"{s['id']}. {s['description']}" for s in self.planner_state.state["plan"]])
-            self.display.print(f"Proposed Plan:\n{plan_str}")
+            self.display.print(Text(f"Proposed Plan:\n{plan_str}"))
             
             if hasattr(self.display, "confirm_async"):
                 confirm = await self.display.confirm_async("Do you want to execute this plan? (y/n)")
@@ -99,7 +100,7 @@ class TukiController:
                 plan_str = "\n".join(
                     [f"{s['id']}. {s['description']}" for s in self.planner_state.state["plan"]]
                 )
-                self.display.print(f"**Auto-generated Plan:**\n{plan_str}\n")
+                self.display.print(Text(f"Auto-generated Plan:\n{plan_str}\n"))
 
             self.display.print("Starting execution directly...")
             await self.executor.execute_plan()
