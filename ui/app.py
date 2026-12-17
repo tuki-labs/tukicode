@@ -3,6 +3,7 @@ from textual.widgets import Header, Footer, Input, RichLog, Static, DirectoryTre
 from textual.widgets.option_list import Option
 from textual.containers import Horizontal, Vertical, Container
 from textual.binding import Binding
+from textual.css.query import NoMatches
 from rich.markdown import Markdown
 from rich.panel import Panel
 from agent_icon import TukiAnimation
@@ -102,7 +103,6 @@ class TukiApp(App):
         background: #1a1a2a;
         color: #ff00ff;
         padding: 0 1;
-        border-bottom: solid #333;
         text-align: center;
         height: 1;
     }
@@ -181,7 +181,11 @@ class TukiApp(App):
     def update_mascot(self) -> None:
         from rich.text import Text
         frame = self.anim.get_current_frame()
-        self.query_one("#mascot-container").update(Text.from_ansi("\n".join(frame)))
+        try:
+            mascot = self.query_one("#mascot-container")
+        except NoMatches:
+            return  # The timer can fire once more while the interface closes.
+        mascot.update(Text.from_ansi("\n".join(frame)))
 
     def update_status(self) -> None:
         model = self.controller.config.model.name
@@ -516,10 +520,16 @@ class TukiApp(App):
             log.write(renderable)
         elif role == "error":
             log.write(f"\n[bold red]Error:[/bold red] {text}")
+        elif role == "system" and not isinstance(text, str):
+            log.write(renderable)  # Diffs and other Rich objects.
         elif role == "system":
             log.write(f"\n[dim italic] {text} [/dim italic]")
         
         self.update_status()
+
+    def refresh_files(self) -> None:
+        """Show files created or removed by the agent, keeping open folders open."""
+        self.query_one("#file-explorer", DirectoryTree).reload()
 
     def set_thinking(self, text: str, visible: bool):
         panel = self.query_one("#thinking-panel")

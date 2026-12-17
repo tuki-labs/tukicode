@@ -45,7 +45,7 @@ fn re_ctrl() -> &'static Regex {
     RE_CTRL.get_or_init(|| Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f]").unwrap())
 }
 fn re_crlf() -> &'static Regex {
-    RE_CRLF.get_or_init(|| Regex::new(r"\r\n").unwrap())
+    RE_CRLF.get_or_init(|| Regex::new(r"\r*\n\r*").unwrap())
 }
 fn re_cr() -> &'static Regex {
     RE_CR.get_or_init(|| Regex::new(r"\r").unwrap())

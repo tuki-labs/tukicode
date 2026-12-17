@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import signal
 import threading
@@ -244,13 +245,22 @@ def _read_pty_raw(proc: BasePTYProcess, pid: int, key: str):
 # ---------------------------------------------------------------------------
 
 BLOCKLIST = [
-    "format", "diskpart", "del /s /q c:\\", "rd /s /q c:\\",
+    "format-volume", "diskpart", "del /s /q c:\\", "rd /s /q c:\\",
     "remove-item -recurse c:\\", "rmdir /s", "rm -rf /", ":(){ :|:& };:"
 ]
 
+# The disk tool as a command of its own, or any "format" aimed at a drive.
+# Words such as "npm run format" or "--format" are harmless.
+_FORMAT_DISK = re.compile(
+    r"""(?:^|[&|;(\n]|\b(?:cmd(?:\.exe)?(?:\s+/\w+)*\s+/[ck]|call|start(?:\s+/\w+)*))\s*["'@]*
+        (?:[\w:%\\.]*\\)?format(?:\.com|\.exe)?(?=["'\s]|$)
+      | \bformat(?:\.com|\.exe)?["']?\s+(?:/\S+\s+)*["']?(?:[a-z]:(?![\\/]\w)|\\\\[?.]\\)""",
+    re.IGNORECASE | re.VERBOSE)
+
+
 def is_blocked(command: str) -> bool:
     cmd_lower = command.lower()
-    return any(b in cmd_lower for b in BLOCKLIST)
+    return any(b in cmd_lower for b in BLOCKLIST) or bool(_FORMAT_DISK.search(command))
 
 def strip_control_sequences(text: str) -> str:
     """
@@ -272,7 +282,8 @@ def strip_control_sequences(text: str) -> str:
     text = re.sub(r'\x1b\]0;[^\x07]*\x07', '', text)
     text = re.sub(r'\x1b\]0;.*?\\', '', text)
     text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f]', '', text)
-    text = re.sub(r'\r\n', '\n', text)
+    # Windows terminals may surround one line break with extra carriage returns.
+    text = re.sub(r'\r*\n\r*', '\n', text)
     text = re.sub(r'\r', '\n', text)
     return text
 

@@ -128,3 +128,38 @@ def test_failed_switch_keeps_previous_model():
 ])
 def test_model_name_selects_provider(model, provider):
     assert model_controller().guess_provider(model) == provider
+
+
+def test_saving_a_session_twice_keeps_one_row(tmp_path, monkeypatch):
+    from agent.context import ConversationContext
+    from config import Config
+    from tools.registry import registry
+    monkeypatch.setattr("config.get_app_dir", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
+    controller = TukiController(Config(), SimpleNamespace(model_name="m"), registry,
+                                ConversationContext(1000), MagicMock())
+    controller.context.add_message("user", "hello")
+    controller.save_session()
+    controller.context.add_message("assistant", "bye")
+    controller.save_session()
+    rows = controller.get_history()
+    assert len(rows) == 1 and rows[0][0] == controller.session_id
+
+
+@pytest.mark.parametrize("models", [None, [], ["llama3:8b"]])
+def test_models_command_lists_local_and_cloud_models(monkeypatch, models):
+    import config
+    import tuki
+    from typer.testing import CliRunner
+    settings = config.Config()
+    settings.model.provider, settings.model.name = "gemini", "gemini-active"
+    settings.gemini.api_key = settings.openrouter.api_key = "fake-key"
+    settings.openrouter.model = "vendor/inactive"
+    monkeypatch.setattr(config, "_config_instance", settings)
+    monkeypatch.setattr("agent.ollama_client.OllamaClient.is_available", AsyncMock(return_value=models is not None))
+    monkeypatch.setattr("agent.ollama_client.OllamaClient.list_models", AsyncMock(return_value=models or []))
+    result = CliRunner().invoke(tuki.app, ["models"])
+    assert result.exit_code == 0, result.output
+    assert "gemini-active (Active)" in result.output and "vendor/inactive (Inactive)" in result.output
+    expected = "not available" if models is None else "llama3:8b" if models else "No local models"
+    assert expected in result.output
