@@ -70,7 +70,7 @@ class TukiController:
             self.planner_state.set_plan(plan)
             
             plan_str = "\n".join([f"{s['id']}. {s['description']}" for s in self.planner_state.state["plan"]])
-            self.display.print(f"**Proposed Plan:**\n{plan_str}")
+            self.display.print(f"Proposed Plan:\n{plan_str}")
             
             if hasattr(self.display, "confirm_async"):
                 confirm = await self.display.confirm_async("Do you want to execute this plan? (y/n)")
