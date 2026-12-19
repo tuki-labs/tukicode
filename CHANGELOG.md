@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.6 — 2026-12-17
 
 - Retry when the connection to OpenRouter cannot be established, including DNS
   failures, instead of ending the turn.
@@ -12,6 +12,11 @@
 - Show command output in the Live Console while the command is running.
 - Fix `tuki models` and the list of local Ollama models in `/model`.
 - Save each session once when leaving with `/exit`.
+- Show text containing brackets, such as `app/[id]/page.tsx`, exactly as written.
+  Permission prompts, plans, replies and errors could hide part of a command or
+  path, and some text closed the program.
+- Ignore screen updates that arrive while the interface closes, which could raise
+  an error on exit.
 - Block the disk formatting tool without blocking commands such as
   `npm run format`.
 

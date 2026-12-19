@@ -6,6 +6,7 @@ from textual.binding import Binding
 from textual.css.query import NoMatches
 from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.text import Text
 from agent_icon import TukiAnimation
 import asyncio
 from ui.screens import ModelSelectScreen, ApiKeyScreen
@@ -173,7 +174,7 @@ class TukiApp(App):
                 if role == "system" and "TukiCode" in (content or ""):
                     continue
                 if content:
-                    self.add_message(role, content)
+                    self.add_message(role, Text(content) if role == "system" else content)
             self.add_message("system", "-------------------------------")
         else:
             self.add_message("system", "Welcome to TukiCode! Type your message below.")
@@ -202,7 +203,7 @@ class TukiApp(App):
                 step_info = f" | Plan: {step}/{total}"
 
         status = f"Mode: {mode} | Model: {model} | Tokens: {tokens} | Autonomy: {autonomy}{step_info}"
-        self.query_one("#status-bar").update(status)
+        self.query_one("#status-bar").update(Text(status))
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         text = event.value.strip()
@@ -240,8 +241,8 @@ class TukiApp(App):
 
         asyncio.create_task(run_task())
 
-    async def confirm_prompt(self, message: str, color: str = "yellow") -> bool:
-        self.add_message("system", f"[bold {color}]⚠️ {message}[/bold {color}]")
+    async def confirm_prompt(self, message: str | Text, color: str = "yellow") -> bool:
+        self.add_message("system", Text.assemble("⚠️ ", message, style=f"bold {color}"))
         input_bar = self.query_one("#input-bar")
         input_bar.placeholder = "Confirm? (y/n) >"
         input_bar.styles.border = ("solid", color)
@@ -257,7 +258,7 @@ class TukiApp(App):
         if self._is_running:
             return
         path = str(event.path)
-        self.add_message("system", f"Analyzing file: [cyan]{path}[/cyan]")
+        self.add_message("system", Text.assemble("Analyzing file: ", (path, "cyan")))
         user_text = f"Read and analyze the file: {path}"
         self.add_message("user", user_text)
         self._is_running = True
@@ -286,20 +287,20 @@ class TukiApp(App):
             self.query_one("#chat-log").clear()
             self.add_message("system", "Chat cleared.")
         elif cmd == "/help":
-            self.add_message("assistant",
+            self.add_message("assistant", Text.from_markup(
 """[bold cyan]─── TukiCode Commands ───[/bold cyan]
 
 [bold magenta]/setup[/bold magenta]                  → Open the interactive configuration wizard
 [bold magenta]/model[/bold magenta]                  → Open model selection menu
 [bold magenta]/model[/bold magenta] [dim]<name>[/dim]          → Switch directly to a model
-[bold magenta]/autonomy[/bold magenta] [dim][low|medium|high][/dim]→ Set confirmation level
-[bold magenta]/risk[/bold magenta] [dim][low|medium|high][/dim]    → Set the highest tool risk allowed
+[bold magenta]/autonomy[/bold magenta] [dim]\\[low|medium|high][/dim]→ Set confirmation level
+[bold magenta]/risk[/bold magenta] [dim]\\[low|medium|high][/dim]    → Set the highest tool risk allowed
 [bold magenta]/history[/bold magenta]                → Show past sessions
 [bold magenta]/clear[/bold magenta]                  → Clear chat log
 [bold magenta]/copy[/bold magenta]                   → Copy last code block
 [bold magenta]/site[/bold magenta]                   → Open TukiCode website
 [bold magenta]/exit[/bold magenta]                   → Exit TukiCode
-""")
+"""))
         elif cmd == "/setup":
             self._open_setup_wizard()
         elif cmd == "/site":
@@ -347,7 +348,7 @@ class TukiApp(App):
         elif cmd == "/history":
             self.show_history()
         else:
-            self.add_message("error", f"Unknown command: [bold]{cmd}[/bold]. Type [bold]/help[/bold] for a list.")
+            self.add_message("error", f"Unknown command: {cmd}. Type /help for a list.")
 
     COMMAND_HINTS = {
         "/setup":    "→ Open configuration wizard",
@@ -368,8 +369,8 @@ class TukiApp(App):
         if value.startswith("/") and not self._is_running:
             matches = {k: v for k, v in self.COMMAND_HINTS.items() if k.startswith(value.split()[0])}
             if matches:
-                hint_text = "   ".join(f"[cyan]{k}[/cyan] {v}" for k, v in list(matches.items())[:4])
-                status.update(hint_text)
+                status.update(Text("   ").join(
+                    Text.assemble((k, "cyan"), f" {v}") for k, v in list(matches.items())[:4]))
             else:
                 self.update_status()
         else:
@@ -387,7 +388,8 @@ class TukiApp(App):
             
             try:
                 self.controller.save_setup(provider, model, key)
-                self.add_message("system", f"[bold green]✓ Configuration saved![/bold green] Provider: [cyan]{provider.upper()}[/cyan] | Model: [cyan]{model}[/cyan]")
+                self.add_message("system", Text.assemble(
+                    ("✓ Configuration saved!", "bold green"), " Provider: ", (provider.upper(), "cyan"), " | Model: ", (model, "cyan")))
             except Exception as e:
                 self.add_message("error", str(e))
                 
@@ -431,8 +433,8 @@ class TukiApp(App):
         
         def fmt_option(p, m):
             is_active = (p == curr_provider and m == curr_model)
-            text = f"  {m}"
-            if is_active: text += " [b](active)[/b]"
+            text = Text(f"  {m}")
+            if is_active: text.append(" (active)", style="bold")
             return Option(text, id=f"{p}:{m}")
 
         models = self.controller.get_available_models()
@@ -473,7 +475,7 @@ class TukiApp(App):
         table.add_column("Model", style="blue")
         
         for r in rows:
-            table.add_row(str(r[0]), r[1], r[2], r[3])
+            table.add_row(*(Text(str(value)) for value in r[:4]))
             
         self.add_message("assistant", table)
 
@@ -494,15 +496,16 @@ class TukiApp(App):
             self.add_message("system", "No assistant response to copy from.")
 
     def add_message(self, role: str, text):
-        from rich.text import Text
-        from rich.markdown import Markdown
+        """Add a message to the chat.
+
+        Strings are shown literally, except "system" strings: those are written by
+        TukiCode and may use markup. Pass a Text to show anything else as system.
+        """
         log = self.query_one("#chat-log")
         
         if isinstance(text, str):
             if role in ["assistant", "user"] and ("#" in text or "**" in text or "```" in text):
                 renderable = Markdown(text)
-            elif role in ["assistant", "system"] and "[" in text and "]" in text:
-                renderable = Text.from_markup(text)
             else:
                 renderable = Text.from_ansi(text)
         else:
@@ -519,7 +522,9 @@ class TukiApp(App):
             log.write(f"\n[bold green]Tool Result:[/bold green]")
             log.write(renderable)
         elif role == "error":
-            log.write(f"\n[bold red]Error:[/bold red] {text}")
+            log.write(Text.assemble("\n", ("Error:", "bold red"), " ", renderable))
+        elif role == "system" and isinstance(text, Text):
+            log.write(Text.assemble("\n ", text, style="dim italic"))
         elif role == "system" and not isinstance(text, str):
             log.write(renderable)  # Diffs and other Rich objects.
         elif role == "system":
@@ -534,7 +539,7 @@ class TukiApp(App):
     def set_thinking(self, text: str, visible: bool):
         panel = self.query_one("#thinking-panel")
         if visible:
-            panel.update(f"[bold yellow]Thinking:[/bold yellow]\n{text}")
+            panel.update(Text.assemble(("Thinking:", "bold yellow"), f"\n{text}"))
             panel.add_class("visible")
         else:
             panel.remove_class("visible")
@@ -542,13 +547,7 @@ class TukiApp(App):
     def update_active_response(self, text: str, role: str = "assistant"):
         panel = self.query_one("#active-response")
         if text:
-            if role == "assistant" and ("#" in text or "**" in text or "```" in text):
-                renderable = Markdown(text)
-            else:
-                renderable = text
-            
-            header = "\n[bold cyan]TukiCode:[/bold cyan]\n"
-            panel.update(header + text)
+            panel.update(Text.assemble("\n", ("TukiCode:", "bold cyan"), f"\n{text}"))
             panel.add_class("visible")
             log = self.query_one("#chat-log")
             log.scroll_end()
