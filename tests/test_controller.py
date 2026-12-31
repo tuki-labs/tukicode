@@ -74,6 +74,7 @@ async def test_build_resumes_only_started_plans(tmp_path, status, resumed):
     controller = plan_controller(tmp_path)
     controller.planner_state.set_plan([{"description": "old step"}])
     controller.planner_state.state["status"] = status
+    controller.display.confirm_async = AsyncMock(return_value=True)
     await controller._run_build("new request")
     assert controller.planner_state.state["plan"][0]["description"] == ("old step" if resumed else "new step")
     assert controller.planner.generate_plan.await_count == (0 if resumed else 1)
@@ -163,3 +164,34 @@ def test_models_command_lists_local_and_cloud_models(monkeypatch, models):
     assert "gemini-active (Active)" in result.output and "vendor/inactive (Inactive)" in result.output
     expected = "not available" if models is None else "llama3:8b" if models else "No local models"
     assert expected in result.output
+
+
+@pytest.mark.asyncio
+async def test_declining_an_old_plan_makes_a_new_one(tmp_path):
+    controller = plan_controller(tmp_path)
+    controller.planner_state.set_plan([{"description": "old step"}])
+    controller.planner_state.state["status"] = "paused"
+    await controller._run_build("something else")
+    assert controller.planner_state.state["plan"][0]["description"] == "new step"
+
+
+def test_plans_live_outside_the_project_and_must_be_well_formed(tmp_path, monkeypatch):
+    from agent.state import PlannerState
+    monkeypatch.setattr("config.get_app_dir", lambda: tmp_path / "app")
+    state = PlannerState.for_workspace(tmp_path / "project")
+    assert (tmp_path / "app") in state.state_file.parents
+    state.set_plan([{"description": "step"}])
+    assert PlannerState.for_workspace(tmp_path / "project").load()
+    state.state_file.write_text('{"status": "paused", "plan": ["x"]}')
+    assert not PlannerState.for_workspace(tmp_path / "project").load()
+
+
+def test_empty_or_private_sessions_are_not_saved():
+    from config import Config
+    controller = TukiController.__new__(TukiController)
+    controller.config = Config()
+    controller.context = SimpleNamespace(get_messages=lambda: [{"role": "system", "content": "s"}])
+    assert controller.save_session() is False
+    controller.config.history.save_conversations = False
+    controller.context = SimpleNamespace(get_messages=lambda: [{"role": "user", "content": "secret"}])
+    assert controller.save_session() is False

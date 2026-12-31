@@ -9,12 +9,6 @@ def get_base_dir():
         return pathlib.Path(sys._MEIPASS)
     return pathlib.Path(__file__).parent.parent
 
-try:
-    import tuki_native
-    HAS_NATIVE = True
-except ImportError:
-    HAS_NATIVE = False
-
 NATIVE_TOOL_RULES = "When you decide to use a tool, call it through the native tool-calling interface. Do not write tool calls as text."
 TEXT_TOOL_RULES = """When you decide to use a tool, provide ONLY a valid JSON object in a markdown code block:
 ```json
@@ -66,18 +60,8 @@ def build_system_prompt(config, tool_registry, native_tools: bool = False) -> st
 2. You can use standard Unix utilities (ls, cat, grep).
 3. NEVER assume the OS is Windows."""
 
-    # Pre-fetch project tree
-    project_tree = "Project tree not available."
-    if HAS_NATIVE:
-        try:
-            tree_output = tuki_native.get_project_tree(str(pathlib.Path.cwd()), 3, [".git", "node_modules", "venv", "target", "build", "__pycache__"])
-            if tree_output:
-                lines = tree_output.splitlines()
-                if len(lines) > 150:
-                    tree_output = "\n".join(lines[:150]) + "\n... (Tree truncated for context limit)"
-                project_tree = tree_output
-        except Exception:
-            pass
+    from tools.workspace import project_tree as build_tree
+    project_tree = build_tree(pathlib.Path.cwd(), 3, max_lines=150)
 
     # Rellenar el template
     values = dict(
@@ -96,15 +80,26 @@ def build_system_prompt(config, tool_registry, native_tools: bool = False) -> st
     
     return full_prompt
 
-def build_compression_prompt(messages_to_compress: List[Dict[str, str]]) -> str:
+def build_compression_prompt(messages: List[Dict], max_chars: int = 48000) -> str:
     prompt_path = get_base_dir() / "prompts" / "compression_prompt.txt"
-    if not prompt_path.exists():
-        template = "Resume esto:\n{history_text}"
-    else:
-        template = prompt_path.read_text(encoding="utf-8")
-        
-    history_text = ""
-    for m in messages_to_compress:
-        history_text += f"[{m['role'].upper()}]: {m['content']}\n\n"
-        
-    return template.replace("{history_text}", history_text)
+    template = prompt_path.read_text(encoding="utf-8") if prompt_path.exists() else "Summarise this:\n{history_text}"
+    parts = []
+    for m in messages:
+        text = m.get("content") or ""
+        # File contents matter less than what was done with them.
+        limit = 1500 if m["role"] == "tool" else 4000
+        if len(text) > limit:
+            text = f"{text[:limit * 2 // 3]}\n[...]\n{text[-limit // 3:]}"
+        for call in m.get("tool_calls") or []:
+            function = call.get("function") or {}
+            text += f"\nCALL {function.get('name')} {str(function.get('arguments'))[:300]}"
+        parts.append(f"[{m['role'].upper()}]: {text.strip()}")
+    # Keep the newest messages if everything does not fit.
+    kept, size = [], 0
+    for part in reversed(parts):
+        size += len(part) + 2
+        if size > max_chars and kept:
+            kept.append("[Older messages omitted]")
+            break
+        kept.append(part[-max_chars:])
+    return template.replace("{history_text}", "\n\n".join(reversed(kept)))

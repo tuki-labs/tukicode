@@ -3,24 +3,31 @@ import json
 import time
 import asyncio
 import re
-from typing import Generator, List, Union
+from typing import List
 
 from .context import tool_results_as_user
+from .result import StreamInterrupted
 
 class OpenRouterError(Exception):
     pass
 
-class RateLimitError(OpenRouterError):
+class RetryableError(OpenRouterError):
+    """A temporary failure: the same request may work a moment later."""
+
+class RateLimitError(RetryableError):
     """Raised when OpenRouter returns 429 (rate limited) or 529 (overloaded)."""
     def __init__(self, message: str, retry_after: float = 0):
         super().__init__(message)
         self.retry_after = retry_after
 
-class ModelOverloadedError(OpenRouterError):
+class ModelOverloadedError(RetryableError):
     """Raised when the upstream model provider is overloaded (529)."""
     pass
 
 class OpenRouterClient:
+    MAX_RETRIES = 5
+    first_chunk_timeout = 240.0  # Includes the waits between attempts.
+
     def __init__(self, model_name: str, temperature: float, max_tokens: int, stream: bool, api_key: str):
         self.model_name = model_name
         self.temperature = temperature
@@ -37,14 +44,14 @@ class OpenRouterClient:
         self.prompt_tokens = 0
         self.completion_tokens = 0
         self.total_tokens = 0
+        self.last_finish_reason = None
 
         # ── Resilience settings ──────────────────────────────────────
         self._client = httpx.AsyncClient(headers=self.headers, timeout=90.0)
         self._semaphore = asyncio.Semaphore(2)   # max 2 concurrent requests
         self._last_request_time = 0.0
         self._min_request_interval = 0.5         # 500ms minimum between requests
-        self._consecutive_errors = 0
-        self._max_consecutive_errors = 5
+        self._send_temperature = True
 
     @property
     def supports_tool_calling(self) -> bool:
@@ -53,13 +60,13 @@ class OpenRouterClient:
         return True
 
     def _build_payload(self, messages: List[dict], tools: List[dict] = None, stream: bool = False) -> dict:
-        """Construye el payload evitando tools en modelos que no las soportan."""
         payload = {
             "model": self.model_name,
             "messages": tool_results_as_user(messages),
-            "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }
+        if self._send_temperature:
+            payload["temperature"] = self.temperature
         if stream:
             payload["stream"] = True
         if tools and self.supports_tool_calling:
@@ -101,7 +108,10 @@ class OpenRouterClient:
 
         # Rate limited
         if status == 429:
-            retry_after = float(response.headers.get("Retry-After", "5"))
+            try:
+                retry_after = max(float(response.headers.get("Retry-After", "5")), 0)
+            except ValueError:  # It may also be a date.
+                retry_after = 5.0
             raise RateLimitError(
                 f"Rate limited by OpenRouter (429): {detail}. Retry after {retry_after}s.",
                 retry_after=retry_after
@@ -110,12 +120,12 @@ class OpenRouterClient:
         # Model overloaded (OpenRouter specific)
         if status == 529:
             raise ModelOverloadedError(
-                "Model provider is temporarily overloaded (529). Will retry."
+                "Model provider is temporarily overloaded (529)."
             )
 
-        # Server errors (500-503)
-        if 500 <= status <= 503:
-            raise OpenRouterError(f"OpenRouter server error ({status}). Will retry.")
+        # Temporary server errors
+        if status in (408, 500, 502, 503, 504):
+            raise RetryableError(f"OpenRouter server error ({status}): {detail}")
 
         # Auth errors (don't retry)
         if status == 401:
@@ -131,209 +141,125 @@ class OpenRouterClient:
         if not response.is_success:
             raise OpenRouterError(f"OpenRouter request rejected ({status}): {detail}")
 
+    async def _pause(self, error: Exception, attempt: int):
+        """Wait before another attempt, or raise a clear error after the last one."""
+        if attempt >= self.MAX_RETRIES - 1:
+            raise OpenRouterError(f"OpenRouter failed after {self.MAX_RETRIES} attempts: {error}") from error
+        if isinstance(error, (RateLimitError, ModelOverloadedError)):
+            self._min_request_interval = min(self._min_request_interval * 1.5, 5.0)
+        await asyncio.sleep(self._get_retry_delay(attempt, getattr(error, "retry_after", 0)))
+
+    @staticmethod
+    def _connection_error(error: httpx.TransportError) -> OpenRouterError:
+        kind = "Could not connect to OpenRouter" if isinstance(error, httpx.ConnectError) else "The connection to OpenRouter failed"
+        return OpenRouterError(f"{kind}. Check your internet connection. ({str(error) or type(error).__name__})")
+
     async def chat(self, messages: List[dict], tools: List[dict] = None, response_format: dict = None) -> dict:
-        MAX_RETRIES = 5
-
-        for attempt in range(MAX_RETRIES):
-            async with self._semaphore:
-                await self._throttle()
-
-                payload = self._build_payload(messages, tools, stream=False)
-                if response_format:
-                    payload["response_format"] = response_format
-
+        payload = self._build_payload(messages, tools)
+        if response_format:
+            payload["response_format"] = response_format
+        for attempt in range(self.MAX_RETRIES):
+            try:
+                async with self._semaphore:
+                    await self._throttle()
+                    response = await self._client.post(f"{self.base_url}/chat/completions", json=payload)
+                    if response.status_code == 400 and payload.pop("response_format", None):
+                        # The model has no JSON mode; the prompt already asks for JSON.
+                        response = await self._client.post(f"{self.base_url}/chat/completions", json=payload)
+                self._handle_error_response(response)
                 try:
-                    response = await self._client.post(
-                        f"{self.base_url}/chat/completions", json=payload
-                    )
-
-                    # Si el modelo no soporta response_format, OpenRouter devuelve 400.
-                    if response.status_code == 400 and response_format:
-                        payload.pop("response_format", None)
-                        response = await self._client.post(
-                            f"{self.base_url}/chat/completions", json=payload
-                        )
-
-                    self._handle_error_response(response)
-
                     data = response.json()
-                    if 'choices' not in data:
-                        raise OpenRouterError(f"Unexpected response: {data}")
-
-                    usage = data.get('usage', {})
-                    self._update_usage(
-                        usage.get('prompt_tokens', 0),
-                        usage.get('completion_tokens', 0)
-                    )
-                    self._consecutive_errors = 0
-                    return data
-
-                except (RateLimitError, ModelOverloadedError) as e:
-                    self._consecutive_errors += 1
-                    retry_after = getattr(e, 'retry_after', 0)
-                    delay = self._get_retry_delay(attempt, retry_after)
-
-                    if attempt < MAX_RETRIES - 1:
-                        # Increase throttle interval on rate limits
-                        self._min_request_interval = min(
-                            self._min_request_interval * 1.5, 5.0
-                        )
-                        await asyncio.sleep(delay)
-                        continue
-                    raise OpenRouterError(
-                        f"Rate limited after {MAX_RETRIES} retries: {str(e)}"
-                    )
-
-                except OpenRouterError:
-                    raise  # Auth errors, etc. — don't retry
-
-                except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError) as e:
-                    self._consecutive_errors += 1
-                    if attempt < MAX_RETRIES - 1:
-                        delay = self._get_retry_delay(attempt)
-                        await asyncio.sleep(delay)
-                        continue
-                    raise OpenRouterError(
-                        f"Connection failed after {MAX_RETRIES} attempts: {str(e)}"
-                    )
-
-                except Exception as e:
-                    raise OpenRouterError(f"Error calling OpenRouter: {str(e)}")
-
-        raise OpenRouterError(f"Request failed after {MAX_RETRIES} attempts.")
+                except ValueError:
+                    raise RetryableError("OpenRouter returned an unreadable reply.") from None
+                if not isinstance(data, dict) or not data.get("choices"):
+                    self._raise_reported((data.get("error") if isinstance(data, dict) else None) or "no reply")
+                self._finish(data)
+                return data
+            except httpx.TransportError as e:
+                await self._pause(self._connection_error(e), attempt)
+            except RetryableError as e:
+                await self._pause(e, attempt)
+            except OpenRouterError as e:
+                if not self._drop_temperature(payload, e):
+                    raise
 
     async def chat_stream(self, messages: List[dict], tools: List[dict] = None):
-        MAX_RETRIES = 5
-
-        for attempt in range(MAX_RETRIES):
-            async with self._semaphore:
-                await self._throttle()
-
-                payload = self._build_payload(messages, tools, stream=True)
-
-                try:
-                    async with self._client.stream(
-                        "POST",
-                        f"{self.base_url}/chat/completions",
-                        json=payload
-                    ) as response:
-                        # Check for error status before reading stream
+        payload = self._build_payload(messages, tools, stream=True)
+        for attempt in range(self.MAX_RETRIES):
+            received = False  # After output, a retry here would repeat text and corrupt tool calls.
+            try:
+                async with self._semaphore:
+                    await self._throttle()
+                    self.last_finish_reason = None
+                    async with self._client.stream("POST", f"{self.base_url}/chat/completions", json=payload) as response:
                         if response.status_code != 200:
-                            # Buffer the error before classifying it; raise_for_status
-                            # alone loses the provider's actual reason for a rejection.
+                            # Read the body first: it holds the provider's actual reason.
                             await response.aread()
                             self._handle_error_response(response)
-
                         async for line in response.aiter_lines():
-                            if not line:
+                            if not line.startswith("data:"):
+                                if line:
+                                    yield ""  # A keep-alive comment: the provider is still working.
                                 continue
-                            if line.startswith("data: "):
-                                line = line[6:]
+                            line = line[5:].strip()
                             if line == "[DONE]":
-                                self._consecutive_errors = 0
                                 return
                             try:
                                 chunk = json.loads(line)
-
-                                # OpenRouter can send error objects mid-stream
-                                if "error" in chunk:
-                                    error_msg = chunk["error"].get("message", str(chunk["error"]))
-                                    if "rate" in error_msg.lower() or chunk["error"].get("code") == 429:
-                                        raise RateLimitError(f"Mid-stream rate limit: {error_msg}")
-                                    raise OpenRouterError(f"Stream error: {error_msg}")
-
-                                if 'choices' in chunk and len(chunk['choices']) > 0:
-                                    delta = chunk['choices'][0].get('delta', {})
-                                    if 'tool_calls' in delta and delta['tool_calls']:
-                                        yield chunk
-                                    elif 'content' in delta and delta['content'] is not None:
-                                        yield delta['content']
-                                if 'usage' in chunk:
-                                    usage = chunk['usage']
-                                    self._update_usage(
-                                        usage.get('prompt_tokens', 0),
-                                        usage.get('completion_tokens', 0)
-                                    )
-                            except json.JSONDecodeError:
+                            except ValueError:
                                 continue
-
-                    self._consecutive_errors = 0
-                    return  # Stream completed successfully
-
-                except (RateLimitError, ModelOverloadedError) as e:
-                    self._consecutive_errors += 1
-                    retry_after = getattr(e, 'retry_after', 0)
-                    delay = self._get_retry_delay(attempt, retry_after)
-
-                    if attempt < MAX_RETRIES - 1:
-                        self._min_request_interval = min(
-                            self._min_request_interval * 1.5, 5.0
-                        )
-                        await asyncio.sleep(delay)
-                        continue
-                    raise OpenRouterError(
-                        f"Rate limited after {MAX_RETRIES} retries: {str(e)}"
-                    )
-
-                except httpx.RemoteProtocolError:
-                    self._consecutive_errors += 1
-                    if attempt < MAX_RETRIES - 1:
-                        delay = self._get_retry_delay(attempt)
-                        await asyncio.sleep(delay)
-                        continue
-                    raise OpenRouterError(
-                        f"Connection reset by server after {MAX_RETRIES} attempts."
-                    )
-
-                except httpx.ConnectError as e:
-                    # Includes DNS failures. The request never reached the service,
-                    # so nothing was generated and retrying is safe.
-                    self._consecutive_errors += 1
-                    if attempt < MAX_RETRIES - 1:
-                        await asyncio.sleep(self._get_retry_delay(attempt))
-                        continue
-                    raise OpenRouterError(
-                        f"Could not connect to OpenRouter after {MAX_RETRIES} attempts. "
-                        f"Check your internet connection. ({e})"
-                    )
-
-                except httpx.ConnectTimeout:
-                    self._consecutive_errors += 1
-                    if attempt < MAX_RETRIES - 1:
-                        delay = self._get_retry_delay(attempt)
-                        await asyncio.sleep(delay)
-                        continue
-                    raise OpenRouterError(
-                        f"Connection timeout after {MAX_RETRIES} attempts."
-                    )
-
-                except httpx.ReadTimeout:
-                    self._consecutive_errors += 1
-                    if attempt < MAX_RETRIES - 1:
-                        delay = self._get_retry_delay(attempt)
-                        await asyncio.sleep(delay)
-                        continue
-                    raise OpenRouterError(
-                        f"Read timeout after {MAX_RETRIES} attempts."
-                    )
-
-                except OpenRouterError:
+                            if not isinstance(chunk, dict):
+                                continue
+                            if chunk.get("error"):
+                                self._raise_reported(chunk["error"])
+                            self._finish(chunk)
+                            delta = ((chunk.get("choices") or [{}])[0]).get("delta") or {}
+                            content = delta.get("content") or ""
+                            received = received or bool(content or delta.get("tool_calls"))
+                            yield content if isinstance(content, str) else ""
+                            if delta.get("tool_calls"):
+                                yield chunk
+                return
+            except httpx.TransportError as e:
+                if received:
+                    raise StreamInterrupted(str(self._connection_error(e))) from e
+                await self._pause(self._connection_error(e), attempt)
+            except RetryableError as e:
+                if received:
+                    raise StreamInterrupted(str(e)) from e
+                await self._pause(e, attempt)
+            except OpenRouterError as e:
+                if received or not self._drop_temperature(payload, e):
                     raise
 
-                except Exception as e:
-                    raise OpenRouterError(f"Error in OpenRouter stream: {str(e)}")
+    def _drop_temperature(self, payload: dict, error: OpenRouterError) -> bool:
+        """Some models accept no temperature, and then no endpoint matches the request."""
+        if "requested parameters" not in str(error) or "temperature" not in payload:
+            return False
+        del payload["temperature"]
+        self._send_temperature = False
+        return True
 
-        raise OpenRouterError(f"Stream failed after {MAX_RETRIES} attempts.")
+    @staticmethod
+    def _raise_reported(error):
+        """Raise the error sent inside a successful HTTP response."""
+        code = error.get("code") if isinstance(error, dict) else None
+        message = str((error.get("message") if isinstance(error, dict) else None) or error)[:1000]
+        if code == 429 or (code is None and re.search(r"rate.?limit", message, re.I)):
+            raise RateLimitError(f"Rate limited: {message}")
+        if code in (408, 500, 502, 503, 504, 529):
+            raise RetryableError(message)
+        raise OpenRouterError(f"OpenRouter error: {message}")
 
-    @property
-    def is_rate_limited(self) -> bool:
-        """Returns True if we've been hitting rate limits frequently."""
-        return self._consecutive_errors >= 3
-
-    def _update_usage(self, prompt: int, completion: int):
-        if prompt > 0 or completion > 0:
-            self.prompt_tokens = prompt
-            self.completion_tokens = completion
+    def _finish(self, data: dict):
+        """Record usage and why the reply ended, when this part reports them."""
+        reason = (data.get("choices") or [{}])[0].get("finish_reason")
+        if reason:
+            self.last_finish_reason = reason
+        usage = data.get("usage") or {}
+        prompt, completion = usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0
+        if prompt or completion:
+            self.prompt_tokens, self.completion_tokens = prompt, completion
             self.total_tokens = prompt + completion
 
     def list_models(self) -> List[str]:

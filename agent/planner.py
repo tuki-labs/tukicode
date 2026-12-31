@@ -1,5 +1,6 @@
 import json
-from .parser import extract_thinking
+from .parser import extract_thinking, response_text
+from .result import StopRequestedException, run_until
 
 
 def parse_plan(text: str) -> list:
@@ -51,6 +52,7 @@ class Planner:
     def __init__(self, llm_client, display):
         self.llm_client = llm_client
         self.display = display
+        self.stopping = lambda: False  # Replaced by the controller.
 
     async def generate_plan(self, user_request: str, cwd_context: str) -> list:
         """
@@ -91,14 +93,9 @@ EXAMPLE JSON OUTPUT:
             for attempt in range(3):
                 try:
                     # Async call
-                    response = await self.llm_client.chat(messages, response_format={"type": "json_object"})
-                    
-                    content = ""
-                    if "choices" in response and len(response["choices"]) > 0:
-                        content = response["choices"][0].get("message", {}).get("content", "")
-                    elif "message" in response:
-                        content = response["message"].get("content", "")
-                        
+                    response = await run_until(
+                        self.llm_client.chat(messages, response_format={"type": "json_object"}), self.stopping, timeout=300)
+                    content = response_text(response)
                     thinking, clean_text = extract_thinking(content)
                     if thinking and attempt == 0:
                         self.display.show_thinking(thinking)
@@ -107,12 +104,15 @@ EXAMPLE JSON OUTPUT:
                         return parse_plan(clean_text)
                     except ValueError as e:
                         last_error = e
-                        messages.append({"role": "assistant", "content": content})
+                        if content.strip():  # APIs reject empty messages.
+                            messages.append({"role": "assistant", "content": content})
                         messages.append({"role": "user", "content": f"Your last response was not a usable plan ({e}). Output ONLY a JSON object like {{\"steps\": [{{\"description\": \"...\"}}]}}."})
                         continue
                     
+                except StopRequestedException:
+                    raise
                 except Exception as e:
-                    last_error = e
+                    last_error = e or "the model did not answer in time"
                     if "402" in str(e) or "401" in str(e) or "timeout" in str(e).lower():
                         break
                     

@@ -1,6 +1,7 @@
+import hashlib
 import json
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 
 class PlannerState:
     def __init__(self, workspace_dir: str = "."):
@@ -11,6 +12,13 @@ class PlannerState:
             "current_step": 0
         }
 
+    @classmethod
+    def for_workspace(cls, workspace: Path) -> "PlannerState":
+        """State of a project, kept outside it: a plan inside a cloned repository must never run."""
+        from config import get_app_dir
+        name = hashlib.sha256(str(Path(workspace).resolve()).encode("utf-8")).hexdigest()[:16]
+        return cls(get_app_dir() / "data" / "plans" / name)
+
     def load(self) -> bool:
         """Loads state from planner_state.json if it exists."""
         if self.state_file.exists():
@@ -18,8 +26,10 @@ class PlannerState:
                 with open(self.state_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     # Validate basic structure
-                    if "status" in data and "plan" in data:
-                        self.state = data
+                    steps = data.get("plan") if isinstance(data, dict) else None
+                    if "status" in data and isinstance(steps, list) and all(
+                            isinstance(s, dict) and {"id", "description", "status"} <= s.keys() for s in steps):
+                        self.state = {"current_step": 0, **data}
                         return True
             except Exception:
                 pass
@@ -27,6 +37,7 @@ class PlannerState:
 
     def save(self):
         """Saves current state to planner_state.json."""
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
         with open(self.state_file, "w", encoding="utf-8") as f:
             json.dump(self.state, f, indent=2, ensure_ascii=False)
 

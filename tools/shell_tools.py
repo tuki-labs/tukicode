@@ -1,323 +1,384 @@
 import os
+import pathlib
 import re
-import sys
 import signal
+import subprocess
+import sys
 import threading
 import time
-from abc import ABC, abstractmethod
-from typing import Union, Dict, Any
-import subprocess
-from .base import tool, ToolResult, RiskLevel
+
+from .base import RiskLevel, ToolResult, tool
 from .registry import registry
 
-# ── tuki_native: Rust-accelerated utilities ─────────────────────────────────
-try:
-    import tuki_native as _native
-    # The source directory alone is importable as a namespace package.
-    # Only enable acceleration when the compiled extension is actually loaded.
-    _NATIVE = all(callable(getattr(_native, name, None)) for name in
-                  ("strip_control_sequences", "strip_ansi", "truncate_output"))
-except ImportError:
-    _native = None
-    _NATIVE = False
+COLUMNS, ROWS = 120, 40
+MAX_FOREGROUND_SECONDS = 120
+MAX_CAPTURED = 2_000_000    # Bytes of output kept per process.
+MAX_FINISHED = 20           # Finished background commands that can still be read.
+SCREEN_INTERVAL = 0.15      # Seconds between updates of the live console.
 
-# ---------------------------------------------------------------------------
-# Global state
-# ---------------------------------------------------------------------------
-_bg_processes: Dict[int, Dict[str, Any]] = {}
 _display = None
+_stop = threading.Event()
+
 
 def set_display(display):
     global _display
     _display = display
 
-# ---------------------------------------------------------------------------
-# PTY Abstraction Layer
-# ---------------------------------------------------------------------------
 
-class BasePTYProcess(ABC):
-    """Abstract interface for a PTY process, regardless of OS."""
-
-    @property
-    @abstractmethod
-    def pid(self) -> int: ...
-
-    @abstractmethod
-    def write(self, data: str) -> None: ...
-
-    @abstractmethod
-    def read(self, n: int) -> bytes: ...
-
-    @abstractmethod
-    def isalive(self) -> bool: ...
-
-    @property
-    @abstractmethod
-    def exit_code(self) -> int | None: ...
-
-    @abstractmethod
-    def terminate(self) -> None: ...
-
-    @abstractmethod
-    def close(self) -> None: ...
+def request_stop():
+    """End the command that the agent is waiting for."""
+    _stop.set()
 
 
-class _WindowsPTY(BasePTYProcess):
-    """Windows implementation backed by pywinpty."""
+def clear_stop():
+    _stop.clear()
 
-    def __init__(self, cmd: str, cwd: str | None, env: dict, dims: tuple[int, int]):
-        from winpty import PTY, PtyProcess
-        shell = r"C:\Windows\System32\cmd.exe"
-        cols, rows = dims
+
+# ── Terminals ───────────────────────────────────────────────────────────────
+# Both classes offer: pid, read() -> bytes (b"" if there is nothing yet, None at
+# the end), write(text), poll() -> exit code or None, terminate() and close().
+
+class _WindowsTerminal:
+    def __init__(self, command: str, cwd: str, env: dict):
+        from winpty import PTY
+        self._pty = PTY(COLUMNS, ROWS)
+        self._quiet_since = None
         # cmd.exe requires its own quoting rules; list2cmdline would escape
         # embedded quotes with backslashes, which cmd treats literally.
-        pty = PTY(cols, rows)
-        env_block = "\0".join(f"{key}={value}" for key, value in env.items()) + "\0"
-        pty.spawn(shell, cwd=cwd or os.getcwd(), env=env_block,
-                  cmdline=f' /d /s /c "{cmd}"')
-        self._proc = PtyProcess(pty)
+        environment = "\0".join(f"{key}={value}" for key, value in env.items()) + "\0"
+        shell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+        self._pty.spawn(shell, cwd=cwd, env=environment, cmdline=f' /d /s /c "{command}"')
+        self.pid = self._pty.pid
 
-    @property
-    def pid(self) -> int:
-        return self._proc.pid
-
-    def write(self, data: str) -> None:
-        self._proc.write(data)
-
-    def read(self, n: int) -> bytes:
-        chunk = self._proc.read(n)
-        if isinstance(chunk, str):
-            return chunk.encode("utf-8", errors="replace")
-        return chunk
-
-    def isalive(self) -> bool:
-        return self._proc.isalive()
-
-    @property
-    def exit_code(self) -> int | None:
-        return self._proc.exitstatus
-
-    def terminate(self) -> None:
-        self._proc.terminate()
-
-    def close(self) -> None:
-        self._proc.close()
-
-
-class _UnixPTY(BasePTYProcess):
-    """macOS / Linux implementation backed by ptyprocess."""
-
-    def __init__(self, cmd: str, cwd: str | None, env: dict, dims: tuple[int, int]):
-        from ptyprocess import PtyProcessUnicode
-        shell = os.environ.get("SHELL", "/bin/bash")
-        cols, rows = dims
-        self._proc = PtyProcessUnicode.spawn(
-            [shell, "-c", cmd],
-            cwd=cwd,
-            env=env,
-            dimensions=(rows, cols),
-        )
-
-    @property
-    def pid(self) -> int:
-        return self._proc.pid
-
-    def write(self, data: str) -> None:
-        self._proc.write(data)
-
-    def read(self, n: int) -> bytes:
+    def read(self) -> bytes | None:
         try:
-            chunk = self._proc.read(n)
-            if isinstance(chunk, str):
-                return chunk.encode("utf-8", errors="replace")
-            return chunk
-        except EOFError:
-            return b""
+            data = self._pty.read(blocking=False)
+        except Exception:
+            data = ""  # Reading after the end is reported as an error.
+        if data:
+            self._quiet_since = None
+            return data.encode("utf-8", errors="replace") if isinstance(data, str) else data
+        # The terminal still delivers output for a moment after the command ends.
+        if self.poll() is not None:
+            self._quiet_since = self._quiet_since or time.monotonic()
+            if time.monotonic() - self._quiet_since > 0.3:
+                return None
+        return b""
 
-    def isalive(self) -> bool:
-        return self._proc.isalive()
+    def write(self, text: str):
+        self._pty.write(text)
+
+    def poll(self) -> int | None:
+        return None if self._pty.isalive() else self._pty.get_exitstatus()
+
+    def terminate(self):
+        # Also ends the programs that the shell started.
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.pid)], capture_output=True, timeout=10,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def close(self):
+        self._pty = _Closed(self.poll())
+
+
+class _Closed:
+    """Replaces a released terminal; dropping the real object frees its handles."""
+
+    def __init__(self, exit_code):
+        self._exit_code = exit_code
+
+    def isalive(self):
+        return False
+
+    def get_exitstatus(self):
+        return self._exit_code
+
+    def read(self, blocking=False):
+        return ""
+
+    def write(self, text):
+        raise OSError("The process has finished.")
+
+
+class _UnixTerminal:
+    def __init__(self, command: str, cwd: str, env: dict):
+        from ptyprocess import PtyProcess
+        shell = os.environ.get("SHELL") or "/bin/sh"
+        self._process = PtyProcess.spawn([shell, "-c", command], cwd=cwd, env=env, dimensions=(ROWS, COLUMNS))
+        self.pid = self._process.pid
+        self._exit_code = None
+        self._lock = threading.Lock()
+
+    def read(self) -> bytes | None:
+        import select
+        try:
+            if not select.select([self._process.fd], [], [], 0.1)[0]:
+                return b""
+            return os.read(self._process.fd, 65536) or None
+        except (OSError, ValueError):
+            return None
+
+    def write(self, text: str):
+        os.write(self._process.fd, text.encode("utf-8"))
+
+    def poll(self) -> int | None:
+        # ptyprocess may block here once the program closes its output.
+        with self._lock:
+            if self._exit_code is None:
+                try:
+                    pid, status = os.waitpid(self.pid, os.WNOHANG)
+                except ChildProcessError:
+                    pid, status = self.pid, 0
+                if pid:
+                    self._exit_code = os.waitstatus_to_exitcode(status)
+            return self._exit_code
+
+    def terminate(self):
+        # The shell leads its own process group, which includes what it started.
+        for number in (signal.SIGHUP, signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(self.pid, number)
+            except (ProcessLookupError, PermissionError):
+                break
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                if self.poll() is not None:
+                    return
+                time.sleep(0.05)
+
+    def close(self):
+        if not self._process.closed:
+            self._process.closed = True
+            self._process.fileobj.close()
+            self._process.fd = -1
+
+
+class Session:
+    """A command running in its own terminal, with its recent output."""
+
+    def __init__(self, command: str, cwd: str, env: dict):
+        self.command, self.cwd = command, cwd
+        self.start_time = time.time()
+        self.terminal = (_WindowsTerminal if sys.platform == "win32" else _UnixTerminal)(command, cwd, env)
+        self.pid = self.terminal.pid
+        self.dropped = 0
+        self._output = bytearray()
+        self._lock = threading.Lock()
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
 
     @property
     def exit_code(self) -> int | None:
-        self._proc.isalive()  # Reap the child so exitstatus/signalstatus is populated.
-        if self._proc.signalstatus is not None:
-            return -self._proc.signalstatus
-        return self._proc.exitstatus
+        return self.terminal.poll()
 
-    def terminate(self) -> None:
-        self._proc.terminate()
+    def wait(self, seconds: float) -> bool:
+        """Wait until the command ends, the time passes or the user stops. True if it ended."""
+        deadline = time.monotonic() + seconds
+        while self.exit_code is None:
+            if _stop.is_set() or time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        self._reader.join(timeout=5)  # The end of the output can arrive after the exit.
+        return True
 
-    def close(self) -> None:
-        self._proc.close()
+    def output(self, max_lines: int = 500) -> str:
+        with self._lock:
+            data, dropped = bytes(self._output), self.dropped
+        text = truncate_output(data, max_lines).strip()
+        if dropped and not text.startswith("... [Truncated"):
+            text = "... [Truncated older output] ...\n" + text
+        if self.exit_code is not None and self._reader.is_alive():
+            text += "\n(The output may be incomplete: another program still uses this terminal.)"
+        return text
 
+    def terminate(self):
+        if self.exit_code is None:
+            self.terminal.terminate()
+        self._reader.join(timeout=2)
+        self.terminal.close()
 
-def _get_pty_process(cmd: str, cwd: str | None, env: dict, dims: tuple[int, int]) -> BasePTYProcess:
-    """Factory: returns the correct PTY implementation for the current OS."""
-    if sys.platform == "win32":
-        return _WindowsPTY(cmd, cwd, env, dims)
-    return _UnixPTY(cmd, cwd, env, dims)
-
-
-def _shell_cmd(command: str) -> list[str]:
-    """Returns the correct shell invocation for quick (non-PTY) commands."""
-    if sys.platform == "win32":
-        return ["cmd", "/c", command]
-    return [os.environ.get("SHELL", "/bin/sh"), "-c", command]
-
-# ---------------------------------------------------------------------------
-# PTY reader thread (shared by both implementations)
-# ---------------------------------------------------------------------------
-
-def _read_pty(proc: BasePTYProcess, pid: int, key: str):
-    """Reads PTY output through a pyte VT100 emulator. Works on all platforms."""
-    try:
-        import pyte
-    except ImportError:
-        _read_pty_raw(proc, pid, key)
-        return
-
-    COLS, ROWS = 120, 40
-    screen = pyte.Screen(COLS, ROWS)
-    stream_parser = pyte.ByteStream(screen)
-    last_snapshot = ""
-
-    try:
+    def _read(self):
+        # Drawing is slower than reading, and Windows discards output that is read too late.
+        screen = _Screen()
+        threading.Thread(target=screen.run, daemon=True).start()
         while True:
-            chunk = proc.read(4096)
-
-            if not chunk:
-                if not proc.isalive():
-                    break
-                time.sleep(0.05)
-                continue
-
-            if pid in _bg_processes:
-                _bg_processes[pid][key] += chunk
-            else:
+            chunk = self.terminal.read()
+            if chunk is None:
                 break
-
-            stream_parser.feed(chunk)
-
-            snapshot_lines = []
-            for line_idx in range(ROWS):
-                line = screen.buffer[line_idx]
-                row_text = ""
-                for col_idx in range(COLS):
-                    char = line[col_idx]
-                    row_text += char.data if char.data else " "
-                snapshot_lines.append(row_text.rstrip())
-
-            while snapshot_lines and not snapshot_lines[-1].strip():
-                snapshot_lines.pop()
-
-            snapshot = "\n".join(snapshot_lines)
-
-            if snapshot != last_snapshot and snapshot.strip():
-                last_snapshot = snapshot
-                if _display:
-                    _display.set_console_screen(snapshot)
-
-    except Exception:
-        pass
-
-
-def _read_pty_raw(proc: BasePTYProcess, pid: int, key: str):
-    """Fallback reader without pyte."""
-    try:
-        while True:
-            chunk = proc.read(1024)
-            if not chunk:
-                if not proc.isalive():
-                    break
-                time.sleep(0.1)
-                continue
-            if pid in _bg_processes:
-                _bg_processes[pid][key] += chunk
-                if _display:
-                    _display.update_console(chunk.decode("utf-8", errors="replace"))
+            if chunk:
+                with self._lock:
+                    self._output += chunk
+                    if len(self._output) > 2 * MAX_CAPTURED:
+                        cut = self._output.find(b"\n", len(self._output) - MAX_CAPTURED) + 1
+                        cut = cut or len(self._output) - MAX_CAPTURED
+                        del self._output[:cut]
+                        self.dropped += cut
+                screen.feed(chunk)
             else:
-                break
-    except Exception:
-        pass
+                time.sleep(0.01)
+        screen.finish()
+        if self.exit_code is not None:
+            self.terminal.close()
 
-# ---------------------------------------------------------------------------
-# Security helpers
-# ---------------------------------------------------------------------------
 
-BLOCKLIST = [
-    "format-volume", "diskpart", "del /s /q c:\\", "rd /s /q c:\\",
-    "remove-item -recurse c:\\", "rmdir /s", "rm -rf /", ":(){ :|:& };:"
-]
+class _Screen:
+    """Shows the output in the live console the way a real terminal would."""
+
+    LIMIT = 16384  # More pending output than this is skipped: only the last screen is visible anyway.
+
+    def __init__(self):
+        self._pending = bytearray()
+        self._lock = threading.Lock()
+        self._finished = threading.Event()
+        self._last = ""
+        self._stream = None
+
+    def feed(self, chunk: bytes):
+        with self._lock:
+            self._pending += chunk
+            del self._pending[:-2 * self.LIMIT]
+
+    def finish(self):
+        self._finished.set()
+
+    def run(self):
+        while not self._finished.wait(SCREEN_INTERVAL):
+            self._draw()
+        self._draw()
+
+    def _draw(self):
+        with self._lock:
+            data = bytes(self._pending)
+            self._pending.clear()
+        if not data or _display is None:
+            return
+        try:
+            import pyte
+            if self._stream is None or len(data) > self.LIMIT:
+                self._screen = pyte.Screen(COLUMNS, ROWS)
+                self._stream = pyte.ByteStream(self._screen)
+            self._stream.feed(data[-self.LIMIT:])
+            text = "\n".join(line.rstrip() for line in self._screen.display).rstrip()
+            if text and text != self._last:
+                self._last = text
+                _display.set_console_screen(text)
+        except Exception:
+            self._stream = None  # The preview must never affect the command.
+
+
+_bg_processes: dict[int, Session] = {}
+
+
+def _forget_old_sessions():
+    finished = [pid for pid, session in list(_bg_processes.items()) if session.exit_code is not None]
+    for pid in finished[:-MAX_FINISHED]:
+        _bg_processes.pop(pid, None)
+
+
+def stop_all():
+    """End every command started here, when TukiCode closes."""
+    for pid in list(_bg_processes):
+        session = _bg_processes.pop(pid, None)
+        try:
+            session.terminate()
+        except Exception:
+            pass
+
+
+# ── Safety net ──────────────────────────────────────────────────────────────
+# Approval by the user is the real protection. This only refuses commands that
+# are practically never intended, in their usual spellings.
+
+_NEVER = re.compile(r"\bformat-volume\b|\bdiskpart\b|:\(\)\s*\{\s*:\|:&\s*\};:|(?:^|[\s;&|])mkfs(?:\.\w+)?\s|"
+                    r"\bdd\b[^;&|\n]*\bof=/dev/(?:sd|hd|nvme|disk)", re.IGNORECASE)
 
 # The disk tool as a command of its own, or any "format" aimed at a drive.
 # Words such as "npm run format" or "--format" are harmless.
 _FORMAT_DISK = re.compile(
     r"""(?:^|[&|;(\n]|\b(?:cmd(?:\.exe)?(?:\s+/\w+)*\s+/[ck]|call|start(?:\s+/\w+)*))\s*["'@]*
         (?:[\w:%\\.]*\\)?format(?:\.com|\.exe)?(?=["'\s]|$)
-      | \bformat(?:\.com|\.exe)?["']?\s+(?:/\S+\s+)*["']?(?:[a-z]:(?![\\/]\w)|\\\\[?.]\\)""",
+      | (?<![-\w])format(?:\.com|\.exe)?["']?\s+(?:/\S+\s+)*["']?(?:[a-z]:(?![\\/]\w)|\\\\[?.]\\)""",
     re.IGNORECASE | re.VERBOSE)
 
+_TOKEN = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
+_DELETE_COMMANDS = {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri"}
+_SYSTEM_FOLDERS = {"/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/sbin", "/system", "/usr", "/users",
+                   "/var", "/applications", "/library", "c:/windows", "c:/users", "c:/program files",
+                   "c:/program files (x86)", "c:/programdata"}
 
-def is_blocked(command: str) -> bool:
-    cmd_lower = command.lower()
-    return any(b in cmd_lower for b in BLOCKLIST) or bool(_FORMAT_DISK.search(command))
 
-def strip_control_sequences(text: str) -> str:
-    """
-    Elimina secuencias de control de cursor pero PRESERVA colores.
-    Rust-accelerated when tuki_native is available.
-    """
+def recursive_delete_targets(command: str) -> list[str]:
+    """Targets of the commands that delete folders with their contents."""
+    targets = []
+    for part in re.split(r"[;&|\n]+", command):
+        tokens = [token.replace('"', "").replace("'", "") for token in _TOKEN.findall(part)]
+        for index, token in enumerate(tokens):
+            name = re.split(r"[\\/]", token.lower())[-1].removesuffix(".exe")
+            if name not in _DELETE_COMMANDS:
+                continue
+            rest = tokens[index + 1:]
+            dos = [t for t in rest if re.fullmatch(r"(?:/[a-z](?::\w+)?)+", t, re.IGNORECASE)] \
+                if name in ("rmdir", "rd", "del", "erase") else []
+            flags = dos + [t for t in rest if t.startswith("-")]
+            recursive = any(f.lower().startswith("/s") or "/s" in f.lower() for f in dos) or any(
+                f.lower() in ("--recursive", "-recurse") or (name in ("remove-item", "ri") and f.lower().startswith("-r"))
+                or (name == "rm" and re.fullmatch(r"-\w*r\w*", f, re.IGNORECASE)) for f in flags)
+            if recursive:
+                targets += [t for t in rest if t not in flags]
+            break
+    return targets
+
+
+def _is_protected(target: str, cwd: str) -> bool:
+    home = pathlib.Path.home().as_posix().lower()
+    path = re.sub(r"(?i)^(?:~|\$home|\$\{home\}|\$env:userprofile|%userprofile%)(?=$|[\\/])", lambda m: home, target)
+    path = re.sub(r"(?i)^(?:%systemdrive%|\$env:systemdrive)", "c:", path).replace("\\", "/").lower()
+    path = re.sub(r"/+", "/", path)
+    path = re.sub(r"/\*(?:\.\*)?$", "/", path)  # Everything inside a folder is as bad as the folder.
+    if re.fullmatch(r"/|[a-z]:/?", path):
+        return True
+    if not re.match(r"/|[a-z]:", path):
+        path = f"{pathlib.Path(cwd).as_posix().lower()}/{path}"
+    path = os.path.normpath(path).replace("\\", "/")
+    parents = [home] + [parent.as_posix().lower() for parent in pathlib.PurePath(home).parents]
+    return path in parents or path in _SYSTEM_FOLDERS
+
+
+def is_blocked(command: str, cwd: str = None) -> bool:
+    return bool(_NEVER.search(command) or _FORMAT_DISK.search(command)) or any(
+        _is_protected(target, cwd or os.getcwd()) for target in recursive_delete_targets(command))
+
+
+# ── Cleaning ────────────────────────────────────────────────────────────────
+
+_TITLE = re.compile(r"\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)")  # Titles, links and other hidden strings.
+_FORWARD = re.compile(r"\x1b\[(\d*)C")
+_MOVE = re.compile(r"\x1b\[[\d;]*[Hf]")
+_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-Z\\^_`a-z=>])")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def strip_control_sequences(text: str | bytes) -> str:
+    """Turn raw terminal output into plain text, keeping the visible spacing."""
     if isinstance(text, bytes):
         text = text.decode("utf-8", errors="replace")
-    if _NATIVE:
-        return _native.strip_control_sequences(text)
-    # ── Pure Python fallback ──
-    import re
-    text = re.sub(r'\x1b\[\d*;\d*[Hf]', '', text)
-    text = re.sub(r'\x1b\[\d*[ABCD]', '', text)
-    text = re.sub(r'\x1b\[\d*[JK]', '', text)
-    text = re.sub(r'\x1b\[\?\d+[hl]', '', text)
-    text = re.sub(r'\x1b\[[\d;]*[Mm]', '', text)
-    text = re.sub(r'\x1b[=>]', '', text)
-    text = re.sub(r'\x1b\]0;[^\x07]*\x07', '', text)
-    text = re.sub(r'\x1b\]0;.*?\\', '', text)
-    text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f]', '', text)
+    text = _TITLE.sub("", text)
+    text = _FORWARD.sub(lambda m: " " * min(int(m[1] or 1), 200), text)
+    text = _MOVE.sub("\n", text)
+    text = _CONTROL.sub("", _ESCAPE.sub("", text))
     # Windows terminals may surround one line break with extra carriage returns.
-    text = re.sub(r'\r*\n\r*', '\n', text)
-    text = re.sub(r'\r', '\n', text)
-    return text
+    text = re.sub(r"\r*\n\r*", "\n", text)
+    # A progress bar rewrites its line; keep the last version.
+    return re.sub(r"[^\r\n]*\r+(?=[^\r\n])", "", text).replace("\r", "")
 
 
-def strip_ansi(text: str) -> str:
-    """Elimina TODOS los códigos ANSI incluyendo colores. Rust-accelerated when available."""
-    if isinstance(text, bytes):
-        text = text.decode("utf-8", errors="replace")
-    if _NATIVE:
-        return _native.strip_ansi(text)
-    import re
-    ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
-    return ansi_escape.sub('', text)
-
-def truncate_output(text: str, max_lines: int = 500) -> str:
-    if not text:
-        return ""
-    if isinstance(text, bytes):
-        text = text.decode("utf-8", errors="replace")
-    if _NATIVE:
-        return _native.truncate_output(text, max_lines)
-    # ── Pure Python fallback ──
-    text = strip_control_sequences(text)
-    lines = text.splitlines()
+def truncate_output(text: str | bytes, max_lines: int = 500) -> str:
+    lines = strip_control_sequences(text or "").split("\n")
     if len(lines) <= max_lines:
-        return text
+        return "\n".join(lines)
     return f"... [Truncated first {len(lines) - max_lines} lines] ...\n" + "\n".join(lines[-max_lines:])
 
-# ---------------------------------------------------------------------------
-# Tools
-# ---------------------------------------------------------------------------
 
-MAX_FOREGROUND_SECONDS = 120
-
+# ── Tools ───────────────────────────────────────────────────────────────────
 
 def foreground_seconds(value) -> int:
     """Seconds run_shell may wait before moving a command to the background."""
@@ -327,183 +388,115 @@ def foreground_seconds(value) -> int:
         return 30
 
 
-@tool("run_shell", "Executes a command. Use background=True for long-running servers (expo, npm start). Commands exceeding timeout_seconds (max 120) continue in the background.", RiskLevel.HIGH)
-def run_shell(command: str, cwd: str = None, timeout_seconds: Union[int, str] = 30, background: bool = False) -> ToolResult:
-    timeout_seconds = foreground_seconds(timeout_seconds)
+def _environment() -> dict:
+    env = dict(os.environ, FORCE_COLOR="1", TERM="xterm-256color", COLORTERM="truecolor", CI="false",
+               GIT_PAGER="cat", GH_PAGER="cat")
+    # PYTHONUNBUFFERED is not set: a terminal needs none, and it makes Python cut large writes on Windows.
+    if sys.platform != "win32":
+        # A pager would wait for a key that nobody can press.
+        env.update(PAGER="cat", MANPAGER="cat")
+    return env
 
-    if isinstance(background, str):
-        background = background.lower() == "true"
 
-    if is_blocked(command):
-        return ToolResult(success=False, output="", error="The command contains security-blocked patterns.")
-
-    env = os.environ.copy()
-    env["FORCE_COLOR"] = "1"
-    env["TERM"] = "xterm-256color"
-    env["COLORTERM"] = "truecolor"
-    env["CI"] = "false"
-    env["PYTHONUNBUFFERED"] = "1"
-
-    # ── Universal Execution Mode (PTY) ───────────────────────────────────────
+@tool("run_shell", "Runs a command and waits up to timeout_seconds (max 120); a slower command continues in the "
+                   "background. Use background=True for servers and other programs that do not end.", RiskLevel.HIGH)
+def run_shell(command: str, cwd: str = None, timeout_seconds: int = 30, background: bool = False) -> ToolResult:
+    command = command.strip()
+    if not command:
+        return ToolResult(False, "", "The command is empty.")
+    if sys.platform == "win32" and "\n" in command:
+        return ToolResult(False, "", "cmd.exe would run only the first line of this command. Nothing was executed. "
+                                     "Join the commands with && or write them to a script file and run it.")
+    folder = os.path.abspath(os.path.expanduser(cwd)) if cwd else os.getcwd()
+    if not os.path.isdir(folder):
+        return ToolResult(False, "", f"The working directory '{cwd}' does not exist. Nothing was executed.")
+    if is_blocked(command, folder):
+        return ToolResult(False, "", "The command was refused because it would format a disk or delete a system or "
+                                     "home folder. Nothing was executed.")
+    seconds = foreground_seconds(timeout_seconds)
     try:
-        proc = _get_pty_process(command, cwd, env, dims=(120, 40))
-        pid = proc.pid
-        start_time = time.time()
-
-        _bg_processes[pid] = {
-            "process": proc,
-            "command": command,
-            "start_time": start_time,
-            "cwd": cwd or os.getcwd(),
-            "stdout": b"",
-            "stderr": b"",
-            "is_pty": True,
-        }
-
-        reader = threading.Thread(target=_read_pty, args=(proc, pid, "stdout"), daemon=True)
-        _bg_processes[pid]["reader"] = reader
-        reader.start()
-
-        if background:
-            return ToolResult(
-                success=True,
-                output=f"Command started directly in background (PID {pid}). Capturing live output. Use get_process_output to monitor.",
-                metadata={"pid": pid, "background": True, "pty": True},
-            )
-        else:
-            # Wait up to timeout_seconds
-            while proc.isalive():
-                if time.time() - start_time > timeout_seconds:
-                    return ToolResult(
-                        success=True,
-                        output=f"Command exceeded {timeout_seconds}s timeout.\nIt has been automatically moved to the background (PID {pid}).\nOutput so far:\n{truncate_output(_bg_processes[pid]['stdout'])}\n\nUse 'get_process_output' to continue monitoring its progress.",
-                        metadata={"pid": pid, "background": True, "pty": True, "timed_out_moved_to_bg": True},
-                    )
-                time.sleep(0.1)
-            
-            # Command finished within timeout
-            reader.join(timeout=2)
-            exit_code = proc.exit_code
-            exec_time = int((time.time() - start_time) * 1000)
-            output = truncate_output(_bg_processes[pid]["stdout"]).strip()
-            del _bg_processes[pid]
-            proc.close()
-
-            return ToolResult(
-                success=exit_code == 0,
-                output=output,
-                error=None if exit_code == 0 else f"Command exited with code {exit_code}.",
-                metadata={"command": command, "cwd": cwd, "execution_time_ms": exec_time, "exit_code": exit_code},
-            )
-
+        session = Session(command, folder, _environment())
     except Exception as e:
-        return ToolResult(success=False, output="", error=f"Error starting process: {str(e)}")
+        return ToolResult(False, "", f"Error starting process: {e}")
+    pid = session.pid
+    if background:
+        _bg_processes[pid] = session
+        _forget_old_sessions()
+        return ToolResult(True, f"Command started in background (PID {pid}). Use get_process_output to monitor it.",
+                          metadata={"pid": pid, "background": True})
+    if session.wait(seconds):
+        code = session.exit_code
+        output = session.output()
+        session.terminate()
+        return ToolResult(code == 0, output, None if code == 0 else f"Command exited with code {code}.",
+                          {"command": command, "cwd": folder, "exit_code": code,
+                           "execution_time_ms": int((time.time() - session.start_time) * 1000)})
+    if _stop.is_set():
+        session.terminate()
+        return ToolResult(False, session.output(), "Stopped by the user. The command was ended before it finished.",
+                          {"command": command, "cwd": folder, "stopped": True})
+    _bg_processes[pid] = session
+    _forget_old_sessions()
+    return ToolResult(True, f"The command is still running after {seconds}s, so it was moved to the background (PID {pid}).\n"
+                            f"Output so far:\n{session.output()}\n\nUse get_process_output to continue monitoring it.",
+                      metadata={"pid": pid, "background": True, "timed_out_moved_to_bg": True})
+
+
+def _session(pid: int) -> Session:
+    if pid not in _bg_processes:
+        known = ", ".join(map(str, _bg_processes)) or "none"
+        raise ValueError(f"No process found with PID {pid}. Known processes: {known}.")
+    return _bg_processes[pid]
 
 
 @tool("get_process_output", "Reads status and output of a background process. Waits up to wait_seconds (max 25) for it to finish.", RiskLevel.MEDIUM)
-def get_process_output(pid: Union[int, str], wait_seconds: int = 10) -> ToolResult:
+def get_process_output(pid: int, wait_seconds: int = 10) -> ToolResult:
     try:
-        pid = int(pid)
-    except Exception:
-        return ToolResult(success=False, output="", error="Invalid PID format.")
-
-    if pid not in _bg_processes:
-        return ToolResult(success=False, output="", error=f"No process found with PID {pid}.")
-
-    info = _bg_processes[pid]
+        session = _session(pid)
+    except ValueError as e:
+        return ToolResult(False, "", str(e))
     # Waiting here keeps the agent from spending all its turns on instant polls.
-    try:
-        wait_seconds = max(0, min(int(wait_seconds), 25))
-    except (TypeError, ValueError, OverflowError):
-        wait_seconds = 10
-    deadline = time.monotonic() + wait_seconds
-    while info.get("is_pty") and info["process"].isalive() and time.monotonic() < deadline:
-        time.sleep(0.1)
-    output = truncate_output(info["stdout"], max_lines=500)
-
-    status = "Running"
-    exit_code = None
-    if info.get("is_pty"):
-        if not info["process"].isalive():
-            status = "Finished"
-            reader = info.get("reader")
-            if reader:
-                reader.join(timeout=2)
-            exit_code = info["process"].exit_code
-            output = truncate_output(info["stdout"], max_lines=500)
-    else:
-        exit_code = info["process"].poll()
-        if exit_code is not None:
-            status = "Finished"
-
-    return ToolResult(
-        success=status == "Running" or exit_code == 0,
-        output=f"[Status: {status}]\n{output}",
-        error=f"Command exited with code {exit_code}." if status == "Finished" and exit_code != 0 else None,
-        metadata={"pid": pid, "status": status, "command": info["command"], "exit_code": exit_code},
-    )
+    finished = session.wait(max(0, min(wait_seconds, 25)))
+    status, code = ("Finished", session.exit_code) if finished else ("Running", None)
+    return ToolResult(not finished or code == 0, f"[Status: {status}]\n{session.output()}",
+                      f"Command exited with code {code}." if finished and code != 0 else None,
+                      {"pid": pid, "status": status, "command": session.command, "exit_code": code})
 
 
-@tool("list_processes", "Lists all active background processes.", RiskLevel.MEDIUM)
+@tool("list_processes", "Lists the background processes and whether they are still running.", RiskLevel.MEDIUM)
 def list_processes() -> ToolResult:
-    if not _bg_processes:
-        return ToolResult(success=True, output="No active processes.")
-    lines = ["Active Processes:"]
-    for pid, info in _bg_processes.items():
-        elapsed = int(time.time() - info["start_time"])
-        lines.append(f"  PID {pid}: {info['command']} ({elapsed}s)")
-    return ToolResult(success=True, output="\n".join(lines))
+    lines = []
+    for pid, session in list(_bg_processes.items()):
+        code = session.exit_code
+        state = f"running for {int(time.time() - session.start_time)}s" if code is None else f"finished with code {code}"
+        lines.append(f"  PID {pid}: {session.command} ({state})")
+    return ToolResult(True, "\n".join(["Background processes:"] + lines) if lines else "No background processes.")
 
 
-@tool("stop_process", "Stops a background process.", RiskLevel.HIGH)
-def stop_process(pid: Union[int, str]) -> ToolResult:
+@tool("stop_process", "Stops a background process and the programs it started.", RiskLevel.HIGH)
+def stop_process(pid: int) -> ToolResult:
     try:
-        pid = int(pid)
-    except Exception:
-        return ToolResult(success=False, output="", error="Invalid PID.")
-
-    if pid not in _bg_processes:
-        return ToolResult(success=False, output="", error=f"PID {pid} not found.")
-
-    try:
-        info = _bg_processes[pid]
-        proc = info["process"]
-        if info.get("is_pty"):
-            proc.terminate()
-            proc.close()
-        else:
-            proc.terminate()
-        del _bg_processes[pid]
-        return ToolResult(success=True, output=f"Process {pid} stopped.")
+        session = _session(pid)
+        session.terminate()
     except Exception as e:
-        return ToolResult(success=False, output="", error=f"Error: {str(e)}")
+        return ToolResult(False, "", f"Error: {e}")
+    _bg_processes.pop(pid, None)
+    return ToolResult(True, f"Process {pid} stopped.")
 
 
-@tool("send_process_input", "Sends text input to a running background process (e.g. to answer interactive prompts).", RiskLevel.MEDIUM)
-def send_process_input(pid: Union[int, str], text: str) -> ToolResult:
+@tool("send_process_input", "Types text into a running background process and presses Enter, for example to answer a question.", RiskLevel.HIGH)
+def send_process_input(pid: int, text: str) -> ToolResult:
     try:
-        pid = int(pid)
-    except Exception:
-        return ToolResult(success=False, output="", error="Invalid PID.")
-
-    if pid not in _bg_processes:
-        return ToolResult(success=False, output="", error=f"PID {pid} not found.")
-
-    try:
-        info = _bg_processes[pid]
-        proc = info["process"]
-        if not info.get("is_pty"):
-            return ToolResult(success=False, output="", error="Process is not a PTY — cannot send input.")
-        if not text.endswith("\n"):
-            text += "\r\n"
-        proc.write(text)
-        return ToolResult(success=True, output=f"Input sent to PID {pid}.")
+        session = _session(pid)
+        if session.exit_code is not None:
+            raise ValueError(f"Process {pid} has already finished.")
+        # Enter is a carriage return on every system. Exactly one is sent.
+        text = re.sub(r"\r?\n$", "", text)
+        session.terminal.write(text.replace("\r\n", "\r").replace("\n", "\r") + "\r")
     except Exception as e:
-        return ToolResult(success=False, output="", error=f"Error sending input: {str(e)}")
+        return ToolResult(False, "", f"Error sending input: {e}")
+    return ToolResult(True, f"Input sent to PID {pid}.")
 
 
-registry.register(run_shell)
-registry.register(get_process_output)
-registry.register(list_processes)
-registry.register(stop_process)
-registry.register(send_process_input)
+for _tool in (run_shell, get_process_output, list_processes, stop_process, send_process_input):
+    registry.register(_tool)

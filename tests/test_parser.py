@@ -11,7 +11,7 @@ def test_parse_tool_call_valid():
     }
     ```
     """
-    res = parse_response(text)
+    res = parse_response(text, use_native=False)
     assert isinstance(res, list) and len(res) == 1
     assert isinstance(res[0], ToolCall)
     assert res[0].tool_name == "read_file"

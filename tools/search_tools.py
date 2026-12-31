@@ -1,177 +1,246 @@
 import os
-import re
 import pathlib
-import subprocess
+import re
+import time
 from datetime import datetime
-from .base import tool, ToolResult, RiskLevel
-from .registry import registry
 
-# ── tuki_native: Rust-accelerated utilities ─────────────────────────────────
+from .base import RiskLevel, ToolResult, tool
+from .registry import registry
+from .workspace import IGNORED_DIRS, WorkspaceError, decode, is_link, resolve, walk_files
+
+# ── tuki_native: parallel search that also honours .gitignore ───────────────
 try:
     import tuki_native as _native
-    _NATIVE = True
+    # The source folder alone can be imported as an empty package.
+    if not hasattr(_native, "search_code"):
+        _native = None
 except ImportError:
     _native = None
-    _NATIVE = False
 
-# ── Shared ignore list (from Rust if available) ─────────────────────────────
-if _NATIVE and hasattr(_native, 'default_ignore_list'):
-    _DEFAULT_IGNORE = set(_native.default_ignore_list())
-else:
-    _DEFAULT_IGNORE = {
-        "node_modules", ".git", "__pycache__", "venv", ".venv",
-        "dist", "build", "target", ".expo", ".next", "out",
-        "android", "ios", "Pods", ".pytest_cache",
-        "tukicode.egg-info", ".tox", ".mypy_cache",
-    }
+MAX_MATCHES = 50
+MAX_LINES = 190        # Below the limit of the conversation, so notices are never cut.
+MAX_LINE_LENGTH = 300
+MAX_FILE_SIZE = 5_000_000
+MAX_FOUND = 150
+TIME_LIMIT = 20.0      # Seconds.
+# Hidden files are searched, but credentials must not reach a model by accident.
+SECRET_FILE = re.compile(r"\.env(?:\.(?!example$|sample$|template$).*)?|.*\.(?:pem|key|p12|pfx)|id_(?:rsa|dsa|ecdsa|ed25519)|"
+                         r"\.netrc|\.npmrc|\.pypirc|\.git-credentials", re.IGNORECASE)
 
-@tool("search_code", "Searches for a pattern in files (parallel + .gitignore-aware when Rust is available)", RiskLevel.MEDIUM)
-def search_code(query: str, path: str, file_extensions: list = None, case_sensitive: bool = False, context_lines: int = 2) -> ToolResult:
-    p = pathlib.Path(path)
-    if not p.exists():
-        return ToolResult(success=False, output="", error=f"Path '{path}' does not exist.")
 
-    # Strategy 1: Rust native (parallel, .gitignore-aware)
-    if _NATIVE:
-        try:
-            results = _native.search_code(
-                query, str(p),
-                file_extensions=file_extensions,
-                case_sensitive=case_sensitive,
-                context_lines=context_lines,
-                max_results=50,
-            )
-            if results is not None:
-                return ToolResult(
-                    success=True,
-                    output="\n".join(results) if results else "No matches found."
-                )
-        except Exception:
-            pass  # fall through to ripgrep
+def _extensions(value) -> list:
+    """Accept 'py', '.py', '*.py' and 'py, js' alike."""
+    if isinstance(value, str):
+        value = value.split(",")
+    return [e for e in (str(item).strip().lstrip("*").lstrip(".").lower() for item in value or []) if e]
 
-    # Strategy 2: ripgrep (if available in PATH)
-    try:
-        rg_cmd = ["rg", "-n"]
-        if not case_sensitive:
-            rg_cmd.append("-i")
-        if context_lines > 0:
-            rg_cmd.extend(["-C", str(context_lines)])
-        if file_extensions:
-            for ext in file_extensions:
-                rg_cmd.extend(["-g", f"*.{ext.lstrip('.')}"])
-        rg_cmd.extend([query, str(p)])
-        proc = subprocess.run(rg_cmd, capture_output=True, text=True, timeout=10, encoding="utf-8")
-        if proc.returncode in [0, 1]:
-            out = proc.stdout.strip()
-            if out:
-                lines = out.splitlines()
-                return ToolResult(success=True, output="\n".join(lines[:50]))
-            return ToolResult(success=True, output="No matches found.")
-    except Exception:
-        pass
 
-    # Strategy 3: Pure Python fallback
-    regex_flags = 0 if case_sensitive else re.IGNORECASE
-    try:
-        pattern = re.compile(query, regex_flags)
-    except re.error as e:
-        return ToolResult(success=False, output="", error=f"Invalid regex: {str(e)}")
+def _cut(line: str, position: int = 0) -> str:
+    if len(line) <= MAX_LINE_LENGTH:
+        return line
+    start = max(min(position - MAX_LINE_LENGTH // 3, len(line) - MAX_LINE_LENGTH), 0)
+    end = start + MAX_LINE_LENGTH
+    return ("..." if start else "") + line[start:end] + ("..." if end < len(line) else "")
 
-    results = []
-    for file_path in p.rglob("*"):
-        if not file_path.is_file():
-            continue
-        # Skip ignored directories
-        if any(part in _DEFAULT_IGNORE for part in file_path.parts):
-            continue
-        if file_extensions:
-            ext = file_path.suffix.lstrip(".")
-            if ext not in file_extensions and file_path.suffix not in file_extensions:
+
+def _python_search(pattern: re.Pattern, root: pathlib.Path, extensions: list, context: int):
+    """Return (path, [(line number, is match, text)]) for each file, and a list of notices."""
+    explicit = root.is_file()
+    results, matches, notices, large = [], 0, [], 0
+    deadline = time.monotonic() + TIME_LIMIT
+    for path in [root] if explicit else walk_files(root):
+        if not explicit:
+            if extensions and path.suffix.lstrip(".").lower() not in extensions or SECRET_FILE.fullmatch(path.name):
                 continue
-        try:
-            lines = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            for i, line in enumerate(lines):
-                if pattern.search(line):
-                    start = max(0, i - context_lines)
-                    end = min(len(lines), i + context_lines + 1)
-                    for j in range(start, end):
-                        results.append(f"{file_path}:{j+1}:{lines[j]}")
-                    if len(results) >= 50:
-                        break
-        except Exception:
-            continue
-        if len(results) >= 50:
-            break
-
-    if not results:
-        return ToolResult(success=True, output="No matches found.")
-    return ToolResult(success=True, output="\n".join(results[:50]))
-
-# Using Rust for file operations in search_tools
-@tool("find_files", "Searches for files by glob pattern (.gitignore-aware)", RiskLevel.MEDIUM)
-def find_files(pattern: str, root: str, max_depth: int = 5, ignore: list = None) -> ToolResult:
-    p = pathlib.Path(root)
-    if not p.exists():
-        return ToolResult(success=False, output="", error="Root does not exist.")
-    
-    if _NATIVE:
-        try:
-            # tuki_native.find_files returns a list of matching file paths
-            results = _native.find_files(pattern, str(p), max_depth, list(ignore) if ignore else None)
-            return ToolResult(success=True, output="\n".join(results) if results else "No results found.")
-        except Exception:
-            pass  # fall through to pure Python implementation
-
-    ignore_set = set(ignore) if ignore else set()
-    ignore_set.update(_DEFAULT_IGNORE)
-    results = []
-    
-    for file_path in p.rglob(pattern):
-        # Check ignores and depth
-        rel_parts = file_path.relative_to(p).parts
-        if len(rel_parts) > max_depth:
-            continue
-        if any(part in ignore_set for part in rel_parts):
-            continue
-        results.append(str(file_path.absolute()))
-        if len(results) >= 100:
-            break
-            
-    return ToolResult(success=True, output="\n".join(results) if results else "No files found.")
-
-@tool("list_dir", "Lists directory contents", RiskLevel.MEDIUM)
-def list_dir(path: str, recursive: bool = False, show_hidden: bool = False) -> ToolResult:
-    p = pathlib.Path(path)
-    if not p.exists() or not p.is_dir():
-        return ToolResult(success=False, output="", error="Directory does not exist.")
-    
-    if _NATIVE:
-        try:
-            # tuki_native.list_dir returns a pre-formatted string
-            result = _native.list_dir(str(p), recursive, show_hidden)
-            return ToolResult(success=True, output=result)
-        except Exception:
-            pass  # fall through to pure Python implementation
-
-    lines = []
-    items = p.rglob("*") if recursive else p.iterdir()
-    for item in items:
-        if not show_hidden and item.name.startswith("."):
-            continue
-        try:
-            stat = item.stat()
-            mtime = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
-            tipo = "DIR " if item.is_dir() else "FILE"
-            size = stat.st_size if item.is_file() else "-"
-            lines.append(f"{tipo}\t{size}\t{mtime}\t{item.relative_to(p) if recursive else item.name}")
-            if len(lines) > 200:
-                lines.append("... (truncated)")
+            if time.monotonic() > deadline:
+                notices.append("The search was stopped after 20 seconds, so it is incomplete.")
                 break
-        except Exception:
+        try:
+            if path.stat().st_size > MAX_FILE_SIZE:
+                large += 1
+                continue
+            lines = decode(path.read_bytes())[0].replace("\r\n", "\n").split("\n")
+        except (OSError, WorkspaceError):
             continue
-    
-    return ToolResult(success=True, output="\n".join(lines) if lines else "Empty directory.")
+        found = {}
+        for number, line in enumerate(lines):
+            if match := pattern.search(line):
+                found[number] = match.start()
+                if matches + len(found) > MAX_MATCHES:
+                    break
+        if not found:
+            continue
+        found = dict(list(found.items())[:MAX_MATCHES - matches + 1])
+        overflow = matches + len(found) > MAX_MATCHES
+        if overflow:
+            found.popitem()
+        matches += len(found)
+        shown = sorted({n for m in found for n in range(max(m - context, 0), min(m + context + 1, len(lines)))})
+        if shown:
+            results.append((str(path), [(n + 1, n in found, _cut(lines[n], found.get(n, 0))) for n in shown]))
+        if overflow:
+            notices.append(f"Only the first {MAX_MATCHES} matches are shown; there are more.")
+            break
+    if large:
+        notices.append(f"{large} files larger than 5 MB were not searched.")
+    return results, notices
 
-registry.register(search_code)
-registry.register(find_files)
-registry.register(list_dir)
+
+def _format(results, notices) -> str:
+    lines, notices = [], list(notices)
+    for path, found in results:
+        previous = None
+        for number, is_match, text in found:
+            if lines and number - 1 != previous:
+                lines.append("--")
+            previous = number
+            lines.append(f"{path}:{number}:{text}" if is_match else f"{path}-{number}-{text}")
+    if len(lines) > MAX_LINES:
+        lines = lines[:MAX_LINES]
+        notices.append("Not every match is shown.")
+    if not lines:
+        lines = ["No matches found."]
+    elif notices:
+        notices.append("Use a more specific query, path or file_extensions.")
+    return "\n".join([f"NOTE: {' '.join(notices)}"] * bool(notices) + lines)
+
+
+@tool("search_code", "Searches file contents with a regular expression. Returns path:line:text for matches and "
+                     "path-line-text for the lines around them.", RiskLevel.MEDIUM)
+def search_code(query: str, path: str, file_extensions: list = None, case_sensitive: bool = False,
+                context_lines: int = 2) -> ToolResult:
+    if not query:
+        return ToolResult(False, "", "The query is empty.")
+    try:
+        root = resolve(path)
+        pattern = re.compile(query, 0 if case_sensitive else re.IGNORECASE)
+    except WorkspaceError as e:
+        return ToolResult(False, "", str(e))
+    except re.error as e:
+        return ToolResult(False, "", f"Invalid regex: {e}. To search for literal text, escape characters such as ( [ . *")
+    if not root.exists():
+        return ToolResult(False, "", f"Path '{path}' does not exist.")
+    extensions, context = _extensions(file_extensions), min(max(context_lines, 0), 10)
+    if _native:
+        try:
+            return ToolResult(True, _format(*_native.search_code(
+                query, str(root), extensions, case_sensitive, context, MAX_MATCHES, sorted(IGNORED_DIRS),
+                MAX_LINE_LENGTH, MAX_FILE_SIZE, TIME_LIMIT)))
+        except ValueError:
+            pass  # A Python-only expression, such as a lookahead.
+    return ToolResult(True, _format(*_python_search(pattern, root, extensions, context)))
+
+
+def glob_to_regex(pattern: str) -> str:
+    """Translate a glob with *, **, ?, [abc] and {a,b}. The result works in Python and Rust."""
+    pattern = pattern.replace("\\", "/").removeprefix("./")
+    result, index, depth = "", 0, 0
+    while index < len(pattern):
+        char = pattern[index]
+        if pattern.startswith("**/", index):
+            result += "(?:[^/]+/)*"
+            index += 3
+            continue
+        if pattern.startswith("**", index):
+            result += ".*"
+            index += 2
+            continue
+        end = pattern.find("]", index + 2) if char == "[" else -1
+        if char == "*":
+            result += "[^/]*"
+        elif char == "?":
+            result += "[^/]"
+        elif end != -1:
+            content = pattern[index + 1:end].replace("[", "\\[").replace("&", "\\&").replace("~", "\\~")
+            result += "[" + ("^" + content[1:] if content[0] in "!^" else content) + "]"
+            index = end
+        elif char == "{" and "}" in pattern[index:]:
+            result += "(?:"
+            depth += 1
+        elif char == "}" and depth:
+            result += ")"
+            depth -= 1
+        elif char == "," and depth:
+            result += "|"
+        else:
+            result += re.escape(char)
+        index += 1
+    return f"(?i)^(?:{result})$"
+
+
+@tool("find_files", "Finds files by glob, for example '*.py', 'test_*.{js,ts}' or 'src/**/*.ts'. "
+                    "A pattern without '/' is compared with the file name.", RiskLevel.MEDIUM)
+def find_files(pattern: str, root: str = ".", max_depth: int = 20, ignore: list = None) -> ToolResult:
+    if not pattern:
+        return ToolResult(False, "", "The pattern is empty.")
+    try:
+        p = resolve(root)
+        regex = glob_to_regex(pattern)
+        compiled = re.compile(regex)
+    except WorkspaceError as e:
+        return ToolResult(False, "", str(e))
+    except re.error as e:
+        return ToolResult(False, "", f"Invalid pattern: {e}")
+    if not p.is_dir():
+        return ToolResult(False, "", f"Directory '{root}' does not exist.")
+    whole_path = "/" in pattern.replace("\\", "/").removeprefix("./")
+    if _native:
+        found = _native.find_files(regex, str(p), whole_path, max_depth, sorted(IGNORED_DIRS | set(ignore or ())),
+                                   MAX_FOUND + 1)
+    else:
+        found = []
+        for file in walk_files(p, ignore, max_depth):
+            if compiled.match(file.relative_to(p).as_posix() if whole_path else file.name):
+                found.append(str(file))
+                if len(found) > MAX_FOUND:
+                    break
+    if not found:
+        return ToolResult(True, "No files found.")
+    if len(found) > MAX_FOUND:
+        found = [f"NOTE: Only {MAX_FOUND} files are shown; there are more. Use a more specific pattern."] + found[:MAX_FOUND]
+    return ToolResult(True, "\n".join(found))
+
+
+@tool("list_dir", "Lists directory contents: type, size, modification time and name.", RiskLevel.MEDIUM)
+def list_dir(path: str, recursive: bool = False, show_hidden: bool = False) -> ToolResult:
+    try:
+        root = resolve(path)
+    except WorkspaceError as e:
+        return ToolResult(False, "", str(e))
+    if not root.is_dir():
+        return ToolResult(False, "", "Directory does not exist.")
+    lines = []
+
+    def add(folder):
+        for entry in sorted(os.scandir(folder), key=lambda e: (not e.is_dir(), e.name.lower())):
+            if entry.name.startswith(".") and not show_hidden:
+                continue
+            if len(lines) >= 180:
+                return
+            try:
+                info, is_dir = entry.stat(follow_symlinks=False), entry.is_dir()
+            except OSError:
+                continue
+            link = is_link(entry.path)
+            closed = recursive and is_dir and entry.name in IGNORED_DIRS
+            modified = datetime.fromtimestamp(info.st_mtime).strftime("%Y-%m-%d %H:%M")
+            lines.append(f"{'DIR ' if is_dir else 'FILE'}\t{'-' if is_dir else info.st_size}\t{modified}\t"
+                         f"{pathlib.Path(entry.path).relative_to(root)}{' (link)' if link else ''}"
+                         f"{' (contents not listed)' if closed else ''}")
+            if recursive and is_dir and not link and not closed:
+                try:
+                    add(entry.path)
+                except OSError:
+                    continue
+
+    try:
+        add(root)
+    except OSError as e:
+        return ToolResult(False, "", f"Error reading directory: {e}")
+    if len(lines) >= 180:
+        lines.append("... (More items exist. Use a more specific path.)")
+    return ToolResult(True, "\n".join(lines) if lines else "Empty directory.")
+
+
+for _tool in (search_code, find_files, list_dir):
+    registry.register(_tool)

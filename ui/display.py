@@ -5,12 +5,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 from rich.ansi import AnsiDecoder
-from typing import Generator
+from agent.result import StopRequestedException
 from tools.base import ToolResult
-
-
-class StopRequestedException(Exception):
-    pass
 
 
 class TukiDisplay:
@@ -99,8 +95,6 @@ class TukiDisplay:
 
         async for chunk in chunk_generator:
             if self.should_stop:
-                self.should_stop = False
-                self.print("[bold red]Generation aborted by user.[/bold red]")
                 raise StopRequestedException("User requested stop")
 
             full_response += chunk
@@ -221,7 +215,7 @@ class TukiDisplay:
     async def confirm_async(self, message: str | Text) -> bool:
         if self.app:
             return await self.app.confirm_prompt(message)
-        return True
+        return False  # Nobody can answer, so nothing may be approved.
 
     # =============================
     # ❌ ERROR

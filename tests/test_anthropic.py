@@ -1,9 +1,8 @@
-from agent.anthropic_client import AnthropicClient
+from agent.context import plain_turns
 
 
 def test_tool_observations_preserve_order_and_errors():
-    client = AnthropicClient("mock", 0, 100, False, "")
-    _, messages = client._convert_messages([
+    system, messages = plain_turns([
         {"role": "system", "content": "system"},
         {"role": "user", "content": "task"},
         {"role": "assistant", "content": "tool request"},
@@ -12,4 +11,5 @@ def test_tool_observations_preserve_order_and_errors():
         {"role": "assistant", "content": "final"},
     ])
     assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant"]
-    assert messages[2]["content"] == "[TOOL RESULT a]\nfile contents\n\n[TOOL RESULT b]\nERROR: missing file"
+    assert messages[2]["content"] == "[TOOL RESULT]\nfile contents\n\n[TOOL RESULT]\nERROR: missing file"
+    assert system == "system"

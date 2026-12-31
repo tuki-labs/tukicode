@@ -4,9 +4,31 @@ import os
 import tempfile
 import shutil
 from pathlib import Path
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from typing import List, Optional
 import sys
+
+# Suggested models, best general choice first. Checked against the providers' documentation on 2026-12-31.
+SUGGESTED_MODELS = {
+    "ollama": ["qwen3:8b", "llama3.1:8b", "deepseek-coder:1.3b"],
+    "gemini": ["gemini-helium", "gemini-4-neon", "gemini-4-carbon"],
+    "anthropic": ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"],
+}
+# Former defaults that the providers have retired. Only these exact names are replaced.
+RETIRED_MODELS = {
+    "gemini": {"gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash"},
+    "anthropic": {"claude-3-5-sonnet-20240620", "claude-3-opus-20240229", "claude-3-haiku-20240307"},
+    "openrouter": {"claude-3-5-sonnet-20240620"},  # Never was an OpenRouter ID.
+}
+
+
+class ConfigError(Exception):
+    """The configuration file cannot be used. The message tells the user what to fix."""
+
+def _folder(variable: str, default: Path) -> Path:
+    """A folder from the environment. Empty or relative values would put API keys in the open project."""
+    value = os.environ.get(variable, "")
+    return Path(value) if value and Path(value).is_absolute() else default
 
 # Config for CLI
 def get_app_dir() -> Path:
@@ -17,9 +39,9 @@ def get_app_dir() -> Path:
         return legacy
     # Installed packages/binaries may live in read-only directories.
     if sys.platform == "win32":
-        root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "TukiCode"
+        root = _folder("LOCALAPPDATA", Path.home() / "AppData" / "Local") / "TukiCode"
     else:
-        root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "tukicode"
+        root = _folder("XDG_CONFIG_HOME", Path.home() / ".config") / "tukicode"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -29,7 +51,7 @@ class ModelConfig:
     name: str = "deepseek-coder:1.3b"
     provider: str = "ollama"
     temperature: float = 0.2
-    max_tokens: int = 4096
+    max_tokens: int = 8192  # Longest reply; a file has to fit in one
     context_window: int = 32768
 
 # Config for Agent autonomy
@@ -37,22 +59,14 @@ class ModelConfig:
 class AgentConfig:
     risk_level: str = "high"  # Tools above this level are blocked; autonomy_level controls confirmations
     autonomy_level: str = "low"
-    language: str = "es"
-    think_aloud: bool = True
+    max_steps: int = 20  # Model requests per turn
+    animations: bool = True  # False keeps the mascot still
     stream: bool = True
-
-# Config for Search
-@dataclass
-class SearchConfig:
-    use_ripgrep: bool = True
-    max_depth: int = 8
-    ignored_paths: List[str] = field(default_factory=lambda: ["node_modules", ".git", "__pycache__", ".venv", "venv", "dist", "build", ".next"])
 
 
 @dataclass
 class HistoryConfig:
     save_conversations: bool = True
-    max_conversations: int = 100
 
 @dataclass
 class OpenClawConfig:
@@ -63,22 +77,22 @@ class OpenClawConfig:
 class OpenRouterConfig:
     enabled: bool = False
     api_key: str = ""
-    models: List[str] = field(default_factory=lambda: ["openai/gpt-4o", "anthropic/claude-3.5-sonnet"])
-    model: str = "claude-3-5-sonnet-20240620"
+    models: List[str] = field(default_factory=list)
+    model: str = ""
 
 @dataclass
 class GeminiConfig:
     enabled: bool = False
     api_key: str = ""
-    model: str = "gemini-1.5-pro"
-    models: List[str] = field(default_factory=lambda: ["gemini-1.5-pro", "gemini-1.5-flash"])
+    model: str = SUGGESTED_MODELS["gemini"][0]
+    models: List[str] = field(default_factory=lambda: list(SUGGESTED_MODELS["gemini"]))
 
 @dataclass
 class AnthropicConfig:
     enabled: bool = False
     api_key: str = ""
-    model: str = "claude-3-5-sonnet-20240620"
-    models: List[str] = field(default_factory=lambda: ["claude-3-5-sonnet-20240620", "claude-3-opus-20240229"])
+    model: str = SUGGESTED_MODELS["anthropic"][0]
+    models: List[str] = field(default_factory=lambda: list(SUGGESTED_MODELS["anthropic"]))
 
 # Config for Integrations
 @dataclass
@@ -90,7 +104,6 @@ class IntegrationsConfig:
 class Config:
     model: ModelConfig = field(default_factory=ModelConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
-    search: SearchConfig = field(default_factory=SearchConfig)
     history: HistoryConfig = field(default_factory=HistoryConfig)
     integrations: IntegrationsConfig = field(default_factory=IntegrationsConfig)
     openrouter: OpenRouterConfig = field(default_factory=OpenRouterConfig)
@@ -98,72 +111,111 @@ class Config:
     anthropic: AnthropicConfig = field(default_factory=AnthropicConfig)
     setup_completed: bool = False
 
+    def __post_init__(self):
+        self._temporary = {}  # (section, name) -> (value for this session, saved value)
+        self.notices = []     # Changes made while loading, to tell the user.
+
     def save(self):
         save_config(self)
 
+    def override(self, section: str, name: str, value):
+        """Use a value in this session only, for example from --risk."""
+        self._temporary[section, name] = (value, getattr(getattr(self, section), name))
+        setattr(getattr(self, section), name, value)
+
+    def change(self, section: str, name: str, value):
+        """Change and save a value. If it cannot be saved, keep the previous one."""
+        target, temporary = getattr(self, section), self._temporary.pop((section, name), None)
+        previous = getattr(target, name)
+        setattr(target, name, value)
+        try:
+            self.save()
+        except OSError:
+            setattr(target, name, previous)
+            if temporary:
+                self._temporary[section, name] = temporary
+            raise
+
 _config_instance: Optional[Config] = None
 
-def _dict_to_dataclass(dc_type, data_dict):
-    import dataclasses
-    if not dataclasses.is_dataclass(dc_type):
-        return data_dict
-    
-    fieldtypes = {f.name: f.type for f in dataclasses.fields(dc_type)}
-    kwargs = {}
-    for key, value in data_dict.items():
-        if key in fieldtypes:
-            ftype = fieldtypes[key]
-            if dataclasses.is_dataclass(ftype):
-                kwargs[key] = _dict_to_dataclass(ftype, value)
-            else:
-                kwargs[key] = value
-    return dc_type(**kwargs)
+def _read_section(kind, data, name: str):
+    """Build a settings section, checking the type of every value."""
+    if not isinstance(data, dict):
+        raise ConfigError(f"[{name}] must be a section with settings.")
+    values = {}
+    for item in fields(kind):
+        if item.name not in data:
+            continue
+        value, label = data[item.name], f"{name}.{item.name}" if name else item.name
+        if is_dataclass(item.type):
+            values[item.name] = _read_section(item.type, value, label)
+            continue
+        wanted = item.type if isinstance(item.type, type) else list
+        if wanted is float and type(value) is int:
+            value = float(value)
+        if type(value) is not wanted or (wanted is list and not all(isinstance(v, str) for v in value)):
+            expected = {int: "a whole number", float: "a number", bool: "true or false", str: "text in quotes",
+                        list: "a list of texts"}[wanted]
+            raise ConfigError(f"{label} must be {expected}, not {value!r}.")
+        values[item.name] = value
+    return kind(**values)
+
+
+def _replace_retired_models(config: Config):
+    for provider, retired in RETIRED_MODELS.items():
+        section, suggested = getattr(config, provider), SUGGESTED_MODELS.get(provider, [""])
+        if section.models and retired.issuperset(section.models):
+            section.models = [m for m in suggested if m]
+        if section.model in retired:
+            section.model = suggested[0]
+        if config.model.provider == provider and config.model.name in retired and suggested[0]:
+            config.notices.append(f"{config.model.name} was retired by its provider. Using {suggested[0]} instead; "
+                                  "change it with /model.")
+            config.model.name = suggested[0]
+
 
 def load_config() -> Config:
-    """
-    Carga y valida tukicode.toml. Si no existe, lo crea a partir del example.
-    """
+    """Load and check tukicode.toml; without a file, use the defaults."""
     global _config_instance
     if _config_instance is not None:
         return _config_instance
 
-    base_dir = get_app_dir()
-    config_path = base_dir / "tukicode.toml"
-    example_path = base_dir / "tukicode.toml.example"
-
+    config_path = get_app_dir() / "tukicode.toml"
+    example_path = get_app_dir() / "tukicode.toml.example"
     if not config_path.exists():
-        if example_path.exists():
-            shutil.copy(example_path, config_path)
-            print("⚠️ File 'tukicode.toml' not found. A new one has been created from the example.")
-        else:
-            print("⚠️ Neither 'tukicode.toml' nor 'tukicode.toml.example' found. Using default configuration.")
+        if not example_path.exists():
             _config_instance = Config()
             return _config_instance
+        shutil.copy(example_path, config_path)
 
-    with open(config_path, "rb") as f:
-        data = tomllib.load(f)
+    try:
+        data = tomllib.loads(config_path.read_text(encoding="utf-8-sig"))
+        config = _read_section(Config, data, "")
+        for name, allowed in (("risk_level", ("none", "low", "medium", "high")), ("autonomy_level", ("low", "medium", "high"))):
+            value = getattr(config.agent, name).lower()
+            if value not in allowed:
+                raise ConfigError(f"agent.{name} must be one of: {', '.join(allowed)}.")
+            setattr(config.agent, name, value)
+        if config.model.context_window < 2048 or config.model.max_tokens < 1:
+            raise ConfigError("model.context_window must be at least 2048 and model.max_tokens at least 1.")
+    except (ConfigError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise ConfigError(f"{config_path}: {error}\nFix the file, or run 'tuki config --setup' to create a new one "
+                          "(the current file is kept as a copy).") from None
+    _replace_retired_models(config)
+    _config_instance = config
+    return config
 
-    model_cfg = _dict_to_dataclass(ModelConfig, data.get("model", {}))
-    agent_cfg = _dict_to_dataclass(AgentConfig, data.get("agent", {}))
-    search_cfg = _dict_to_dataclass(SearchConfig, data.get("search", {}))
-    history_cfg = _dict_to_dataclass(HistoryConfig, data.get("history", {}))
-    
-    integ_data = data.get("integrations", {})
-    openclaw_cfg = _dict_to_dataclass(OpenClawConfig, integ_data.get("openclaw", {}))
-    integ_cfg = IntegrationsConfig(openclaw=openclaw_cfg)
 
-    _config_instance = Config(
-        model=model_cfg,
-        agent=agent_cfg,
-        search=search_cfg,
-        history=history_cfg,
-        integrations=integ_cfg,
-        openrouter=_dict_to_dataclass(OpenRouterConfig, data.get("openrouter", {})),
-        gemini=_dict_to_dataclass(GeminiConfig, data.get("gemini", {})),
-        anthropic=_dict_to_dataclass(AnthropicConfig, data.get("anthropic", {})),
-        setup_completed=data.get("setup_completed") is True,
-    )
-    return _config_instance
+def reset_config() -> Path:
+    """Set an unusable file aside and continue with the defaults. Returns the copy."""
+    global _config_instance
+    path = get_app_dir() / "tukicode.toml"
+    number = 1
+    while (copy := path.with_name(f"tukicode.toml.broken-{number}")).exists():
+        number += 1
+    os.replace(path, copy)
+    _config_instance = Config()
+    return copy
 
 def _dump_toml(data: dict) -> str:
     """Serialize configuration values with TOML-compatible string escaping."""
@@ -188,7 +240,11 @@ def _dump_toml(data: dict) -> str:
 def save_config(config: Config):
     """Atomically save all providers, escaping paths, quotes and control characters."""
     config_path = get_app_dir() / "tukicode.toml"
-    text = _dump_toml(asdict(config))
+    data = asdict(config)
+    for (section, name), (temporary, saved) in config._temporary.items():
+        if data[section][name] == temporary:
+            data[section][name] = saved
+    text = _dump_toml(data)
     temporary_path = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=config_path.parent,
