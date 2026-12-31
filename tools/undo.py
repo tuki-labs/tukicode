@@ -71,6 +71,7 @@ class ChangeHistory:
             files = self._open().files
             if path in files:
                 files[path].after = after
+                files[path].mode = files[path].mode or mode
             else:
                 files[path] = _Change(before, after, mode)
             self._trim()
@@ -86,6 +87,7 @@ class ChangeHistory:
             for path, (data, mode) in contents.files.items():
                 if path in request.files:
                     request.files[path].after = None
+                    request.files[path].mode = request.files[path].mode or mode
                 else:
                     request.files[path] = _Change(data, None, mode)
             self._trim()
