@@ -1,5 +1,6 @@
 import asyncio
 import json
+from rich.text import Text
 from agent.result import TurnResult
 from agent.parser import extract_thinking
 from agent.state import PlannerState
@@ -157,7 +158,7 @@ class Executor:
                 self.state.state["current_step"] = step_id
                 self.state.save()
                 self.display.print(f"--- Executing Step {step_id}/{total_steps} ---")
-                self.display.print(f"Task: {description}")
+                self.display.print(Text(f"Task: {description}"))
                 completed = [s["description"] for s in self.state.state["plan"]
                              if s["status"] == "completed"]
                 step_prompt = (

@@ -3,6 +3,7 @@ from rich.panel import Panel
 from rich.markdown import Markdown
 from rich.syntax import Syntax
 from rich.table import Table
+from rich.text import Text
 from rich.ansi import AnsiDecoder
 from typing import Generator
 from tools.base import ToolResult
@@ -78,12 +79,14 @@ class TukiDisplay:
     # 🧠 PRINT GENERAL
     # =============================
     def print(self, text):
+        """Show a message. Strings may contain markup; pass a Text for anything
+        written by the model, the user or a file, so brackets stay literal."""
         if self.app:
             if isinstance(text, Panel) and "Thinking" in str(text.title):
                 content = str(text.renderable)
                 self._call_ui(self.app.set_thinking, content, True)
             else:
-                self._call_ui(self.app.add_message, "system", str(text))
+                self._call_ui(self.app.add_message, "system", text if isinstance(text, Text) else str(text))
         else:
             self.console.print(text)
 
@@ -171,7 +174,7 @@ class TukiDisplay:
         if self.app:
             self._call_ui(self.app.add_message, "tool_result", msg)
         else:
-            self.console.print(msg)
+            self.console.print(Text(msg))
 
     # =============================
     # 🧠 THINKING
@@ -181,7 +184,7 @@ class TukiDisplay:
             self._call_ui(self.app.set_thinking, text, visible)
         else:
             if visible:
-                self.console.print(Panel(text, title="Thinking", border_style="dim"))
+                self.console.print(Panel(Text(text), title="Thinking", border_style="dim"))
 
     # =============================
     # 🔍 DIFF
@@ -205,7 +208,7 @@ class TukiDisplay:
         table.add_column("Tokens", style="yellow")
 
         for r in rows:
-            table.add_row(str(r[0]), r[1], r[2], r[3], str(r[4]))
+            table.add_row(*(Text(str(value)) for value in r[:5]))
 
         if self.app:
             self._call_ui(self.app.add_message, "assistant", table)
@@ -215,7 +218,7 @@ class TukiDisplay:
     # =============================
     # ❓ CONFIRM
     # =============================
-    async def confirm_async(self, message: str) -> bool:
+    async def confirm_async(self, message: str | Text) -> bool:
         if self.app:
             return await self.app.confirm_prompt(message)
         return True
@@ -227,7 +230,7 @@ class TukiDisplay:
         if self.app:
             self._call_ui(self.app.add_message, "error", message)
         else:
-            self.console.print(f"[red]Error: {message}[/red]")
+            self.console.print(Text(f"Error: {message}", style="red"))
 
     # =============================
     # ⏳ SPINNER
@@ -235,9 +238,9 @@ class TukiDisplay:
     def show_spinner(self, message: str, details: str = ""):
         from contextlib import contextmanager
 
-        msg = f"[dim]{message}[/dim]"
+        msg = Text(message, style="dim")
         if details:
-            msg += f" [grey37]({details})[/grey37]"
+            msg.append(f" ({details})", style="grey37")
 
         self.print(msg)
 
