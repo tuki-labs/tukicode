@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Use Google's current library, `google-genai`, for Gemini. The previous one,
+  `google-generativeai`, is discontinued. Your key, models and settings stay the same.
+- Show the message of the service in Gemini errors, and close the connection when
+  a reply is stopped.
+
 ## 1.4.0 — 2026-12-31
 
 ### Changes in behaviour

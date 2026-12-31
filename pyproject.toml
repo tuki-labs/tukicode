@@ -14,7 +14,7 @@ dependencies = [
     "ollama>=0.1.0",
     "httpx>=0.25.0",
     "pyperclip>=1.8.0",
-    "google-generativeai>=0.5.0",
+    "google-genai>=3.0,<4",
     "anthropic>=0.25.0",
     "markdown-it-py>=3.0.0",
     "textual==8.2.5",
