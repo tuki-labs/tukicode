@@ -6,7 +6,7 @@ markdown-it-py
 pytest
 pytest-asyncio
 pyperclip
-google-generativeai
+google-genai>=3.0,<4
 anthropic
 textual==8.2.5
 pyte
