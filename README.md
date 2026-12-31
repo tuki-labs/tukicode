@@ -136,7 +136,7 @@ The agent receives your message and enters the ReAct loop directly. It thinks, c
 
 ### Build Mode
 
-1. If there is a pending plan in `planner_state.json`, execution resumes from the last pending step.
+1. If this project has an unfinished plan, TukiCode shows it and asks whether to resume it. Plans are stored in TukiCode's own data folder, never inside the project.
 2. If there is no existing plan, `Planner.generate_plan()` is called automatically. The generated plan is **displayed** in the chat before execution starts.
 3. `Executor.execute_plan()` runs immediately — **no confirmation is asked**.
 

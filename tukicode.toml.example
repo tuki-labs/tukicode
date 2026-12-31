@@ -1,24 +1,17 @@
 [model]
 name = "deepseek-coder:1.3b"
 temperature = 0.2
-max_tokens = 4096
-context_window = 32768
+max_tokens = 8192  # longest reply; a file written by the agent has to fit in one
+context_window = 32768  # lower it if a local model runs out of memory
 
 [agent]
 risk_level = "high"  # low | medium | high: tools above this level are blocked (writing and shell need high)
 autonomy_level = "low"  # low | medium | high: low confirms every medium or high risk action
-language = "es"
-think_aloud = true
-stream = true
-
-[search]
-use_ripgrep = true
-max_depth = 8
-ignored_paths = ["node_modules", ".git", "__pycache__", ".venv", "venv", "dist", "build", ".next"]
+max_steps = 20  # model requests per turn
+animations = true  # false keeps the mascot still
 
 [history]
-save_conversations = true
-max_conversations = 100
+save_conversations = true  # false: nothing is stored when you exit
 
 [integrations.openclaw]
 enabled = false

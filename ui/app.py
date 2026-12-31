@@ -1,11 +1,10 @@
 from textual.app import App, ComposeResult
-from textual.widgets import Header, Footer, Input, RichLog, Static, DirectoryTree, OptionList, Tabs, Tab
+from textual.widgets import Header, Footer, Input, RichLog, Static, DirectoryTree, Tabs, Tab
 from textual.widgets.option_list import Option
-from textual.containers import Horizontal, Vertical, Container
+from textual.containers import Horizontal, Vertical
 from textual.binding import Binding
 from textual.css.query import NoMatches
 from rich.markdown import Markdown
-from rich.panel import Panel
 from rich.text import Text
 from agent_icon import TukiAnimation
 import asyncio
@@ -334,8 +333,7 @@ class TukiApp(App):
             else:
                 level = args[0].lower()
                 if level in ["low", "medium", "high"]:
-                    self.controller.config.agent.autonomy_level = level
-                    self.controller.config.save()
+                    self.controller.config.change("agent", "autonomy_level", level)
                     self.add_message("system", f"Autonomy → [bold]{level}[/bold]")
                     self.update_status()
                 else:
@@ -346,8 +344,7 @@ class TukiApp(App):
                 self.add_message("system", f"Current risk limit: [bold]{current}[/bold]  (options: low / medium / high)")
             elif args[0].lower() in ["low", "medium", "high"]:
                 level = args[0].lower()
-                self.controller.config.agent.risk_level = level
-                self.controller.config.save()
+                self.controller.config.change("agent", "risk_level", level)
                 self.add_message("system", f"Risk limit → [bold]{level}[/bold]")
             else:
                 self.add_message("error", "Invalid risk level. Use: low / medium / high")

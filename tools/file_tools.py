@@ -1,284 +1,279 @@
-import os
 import difflib
+import os
 import pathlib
 import re
-from .base import tool, ToolResult, RiskLevel
+import shutil
+import stat
+import sys
+
+from .base import RiskLevel, ToolResult, tool
 from .registry import registry
-
-# ── tuki_native: Rust-accelerated utilities ─────────────────────────────────
-try:
-    import tuki_native as _native
-    _NATIVE = True
-except ImportError:
-    _native = None
-    _NATIVE = False
-
-# ── Shared ignore list (from Rust if available, otherwise hardcoded) ────────
-if _NATIVE and hasattr(_native, 'default_ignore_list'):
-    _DEFAULT_IGNORE = set(_native.default_ignore_list())
-else:
-    _DEFAULT_IGNORE = {
-        "node_modules", ".git", "__pycache__", "venv", ".venv",
-        "dist", "build", "target", ".expo", ".next", "out",
-        "android", "ios", "Pods", ".pytest_cache",
-        "tukicode.egg-info", ".tox", ".mypy_cache",
-    }
-
-def _unescape_whole_file(content: str) -> str:
-    """Repair a file sent on one line with literal \\n separators.
-
-    Escapes that only occur inside quoted strings are legitimate code or JSON.
-    Other characters, such as accents, are left untouched.
-    """
-    if "\n" in content or "\\n" not in content:
-        return content
-    outside = re.sub(r"""(?<!\\)"(?:\\.|[^"\\])*"|(?<!\\)'(?:\\.|[^'\\])*'""", "", content)
-    if "\\n" not in outside:
-        return content
-    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "'": "'", "\\": "\\"}
-    return re.sub(r"\\(.)", lambda m: escapes.get(m.group(1), m.group(0)), content)
+from .workspace import (WorkspaceError, decode, digest, encode, is_link, ledger, main_newline, project_tree,
+                        replace_file, resolve, syntax_warning, with_newlines, write_new)
 
 
-def _read_exact(p: pathlib.Path) -> str:
-    """Read text without translating line endings."""
-    return p.read_bytes().decode("utf-8")
+def _failed(action: str, error: Exception) -> ToolResult:
+    if isinstance(error, WorkspaceError):
+        return ToolResult(False, "", str(error))
+    return ToolResult(False, "", f"Error {action}: {error}")
 
 
-def _with_newlines(text: str, newline: str) -> str:
-    return text.replace("\r\n", "\n").replace("\n", newline)
-
-
-@tool("read_file", "Reads the content of a file. For large files, only reads first 1000 lines.", RiskLevel.MEDIUM)
-def read_file(path: str, max_lines: int = 1000, start_line: int = 0) -> ToolResult:
-    p = pathlib.Path(path).expanduser().resolve()
-    if not p.exists() or not p.is_file():
-        return ToolResult(success=False, output="", error=f"The file '{path}' does not exist or is not a valid file.")
-    
-    try:
-        max_lines = int(max_lines)
-    except:
-        max_lines = 1000
-    try:
-        start_line = int(start_line)
-    except:
-        start_line = 0
-
-    # Strategy 1: Rust native (with line numbers and binary detection)
-    if _NATIVE and hasattr(_native, 'read_file_lines'):
-        try:
-            content, total_lines = _native.read_file_lines(str(p), max_lines, start_line)
-            size = p.stat().st_size
-            return ToolResult(
-                success=True,
-                output=content,
-                metadata={
-                    "size_bytes": size,
-                    "total_lines": total_lines,
-                    "showing_from": start_line,
-                    "showing_to": min(start_line + max_lines, total_lines),
-                    "extension": p.suffix,
-                }
-            )
-        except Exception:
-            pass  # fall through to Python
-
-    # Strategy 2: Pure Python fallback
-    try:
-        content = p.read_text(encoding="utf-8")
-        lines = content.splitlines()
-        total_lines = len(lines)
-        size = p.stat().st_size
-
-        end = min(start_line + max_lines, total_lines)
-        if start_line > 0 or total_lines > max_lines:
-            selected = lines[start_line:end]
-            numbered = "\n".join(
-                f"{i + start_line + 1:>4} | {line}"
-                for i, line in enumerate(selected)
-            )
-            if end < total_lines:
-                numbered += f"\n\n... ({total_lines - end} more lines. Use start_line={end} to continue.)"
-            content = numbered
-
-        return ToolResult(
-            success=True, output=content,
-            metadata={
-                "size_bytes": size,
-                "total_lines": total_lines,
-                "showing_from": start_line,
-                "showing_to": end,
-                "extension": p.suffix,
-            }
-        )
-    except Exception as e:
-        return ToolResult(success=False, output="", error=f"Error reading file: {str(e)}")
-
-@tool("write_file", "Writes the file. If create_dirs=True, creates folders", RiskLevel.HIGH)
-def write_file(path: str, content: str, create_dirs: bool = True) -> ToolResult:
-    p = pathlib.Path(path).expanduser().resolve()
-    if create_dirs:
-        p.parent.mkdir(parents=True, exist_ok=True)
-    
-    try:
-        content = _unescape_whole_file(content)
-        if p.is_file():
-            # Keep the line endings of the file being replaced.
-            existing = p.read_bytes()
-            if b"\n" in existing:
-                content = _with_newlines(content, "\r\n" if b"\r\n" in existing else "\n")
-        elif p.suffix.lower() in (".bat", ".cmd"):
-            content = _with_newlines(content, "\r\n")  # cmd.exe needs CRLF.
-        # Bytes avoid Windows turning every LF into CRLF.
-        p.write_bytes(content.encode("utf-8"))
-        return ToolResult(success=True, output=f"File '{p}' successfully written.")
-    except Exception as e:
-        return ToolResult(success=False, output="", error=f"Error writing file: {str(e)}")
-
-@tool("patch_file", "Replaces old_str with new_str. Default requires a unique match; -1=all, N>0=0-indexed occurrence. Narrow old_str to disambiguate.", RiskLevel.HIGH)
-def patch_file(path: str, old_str: str, new_str: str, occurrence: int = 0) -> ToolResult:
-    p = pathlib.Path(path).expanduser().resolve()
-    if not p.exists() or not p.is_file():
-        return ToolResult(success=False, output="", error=f"The file '{path}' does not exist.")
-    
-    try:
-        occurrence = int(occurrence)
-    except:
-        occurrence = 0
-
-    # Apply the same ambiguity policy before either the Rust or Python path.
-    if not old_str or occurrence < -1:
-        return ToolResult(success=False, output="", error="Invalid patch target or occurrence.")
-    try:
-        content = _read_exact(p)
-    except Exception as e:
-        return ToolResult(success=False, output="", error=f"Error reading file: {e}")
-    # The model sees and sends LF; match it against either line ending.
-    pattern = r"\r?\n".join(re.escape(part) for part in _with_newlines(old_str, "\n").split("\n"))
-    matches = list(re.finditer(pattern, content))
-    count = len(matches)
-    new_str = _with_newlines(new_str, "\r\n" if "\r\n" in content else "\n")
-    if occurrence == 0 and count > 1:
-        return ToolResult(success=False, output="", error="Ambiguity: old_str matches multiple locations. Narrow old_str or explicitly select an occurrence.")
-
-    # Strategy 1: Rust native diff engine
-    exact = {match.group() for match in matches}
-    if _NATIVE and hasattr(_native, 'apply_patch') and len(exact) == 1:
-        try:
-            diff = _native.apply_patch(str(p), exact.pop(), new_str, occurrence)
-            return ToolResult(
-                success=True,
-                output=f"File '{p}' successfully modified.",
-                metadata={"diff": diff}
-            )
-        except Exception as e:
-            error_msg = str(e)
-            if "not found" in error_msg.lower():
-                return ToolResult(success=False, output="", error="The string 'old_str' was not found in the file.")
-            # fall through to Python for other errors
-
-    # Strategy 2: Pure Python fallback
-    try:
-        if count == 0:
-            return ToolResult(success=False, output="", error="The string 'old_str' was not found in the file.")
-        
-        if occurrence >= count:
-            return ToolResult(success=False, output="", error=f"Requested occurrence {occurrence} but only {count} found.")
-        selected = matches if occurrence == -1 else [matches[occurrence]]
-        pieces, position = [], 0
-        for match in selected:
-            pieces += [content[position:match.start()], new_str]
-            position = match.end()
-        new_content = "".join(pieces) + content[position:]
-        p.write_bytes(new_content.encode("utf-8"))
-        
-        diff = "\n".join(difflib.unified_diff(
-            content.splitlines(),
-            new_content.splitlines(),
-            fromfile=f"a/{path}",
-            tofile=f"b/{path}",
-            lineterm=""
-        ))
-        return ToolResult(success=True, output=f"File '{p}' successfully modified.", metadata={"diff": diff})
-    except Exception as e:
-        return ToolResult(success=False, output="", error=f"Error patching file: {str(e)}")
-
-@tool("delete_file", "Deletes a single file", RiskLevel.HIGH)
-def delete_file(path: str) -> ToolResult:
-    p = pathlib.Path(path).expanduser().resolve()
-    if not p.exists():
-        return ToolResult(success=False, output="", error=f"The file '{path}' does not exist.")
+def _existing_file(path: str) -> pathlib.Path:
+    p = resolve(path)
     if p.is_dir():
-        return ToolResult(success=False, output="", error=f"'{path}' is a directory. Use delete_directory to delete folders.")
-    try:
-        p.unlink()
-        return ToolResult(success=True, output=f"File '{p}' deleted.")
-    except Exception as e:
-        return ToolResult(success=False, output="", error=f"Error deleting file: {str(e)}")
+        raise WorkspaceError(f"'{path}' is a directory. Use list_dir to see its contents.")
+    if not p.is_file():
+        raise WorkspaceError(f"The file '{path}' does not exist or is not a regular file.")
+    return p
 
-@tool("delete_directory", "Deletes a folder and all its contents recursively", RiskLevel.HIGH)
-def delete_directory(path: str) -> ToolResult:
-    import shutil
-    p = pathlib.Path(path).expanduser().resolve()
-    if not p.exists():
-        return ToolResult(success=False, output="", error=f"The directory '{path}' does not exist.")
-    if not p.is_dir():
-        return ToolResult(success=False, output="", error=f"'{path}' is not a directory.")
+
+@tool("read_file", "Reads a text file with line numbers ('  12 | text'; the numbers are not part of the file). "
+                   "start_line is the number of lines to skip. Reads up to max_lines lines per call.", RiskLevel.MEDIUM)
+def read_file(path: str, max_lines: int = 1000, start_line: int = 0) -> ToolResult:
     try:
-        shutil.rmtree(p)
-        return ToolResult(success=True, output=f"Directory '{p}' and all its contents have been deleted.")
-    except Exception as e:
-        return ToolResult(success=False, output="", error=f"Error deleting directory: {str(e)}")
+        p = _existing_file(path)
+        data = p.read_bytes()
+        text, encoding = decode(data)
+    except (WorkspaceError, OSError) as e:
+        return _failed("reading file", e)
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines[-1] == "":
+        lines.pop()  # The file ends with a line break.
+    total = len(lines)
+    start = max(start_line, 0)
+    end = min(start + max_lines, total) if max_lines > 0 else total
+    if start and start >= total:
+        return ToolResult(False, "", f"start_line={start} is past the end: the file has {total} lines.")
+    output = "\n".join(f"{number:>4} | {line}" for number, line in enumerate(lines[start:end], start + 1))
+    if end < total:
+        output += f"\n\n... ({total - end} more lines. Use start_line={end} to continue.)"
+    if encoding not in ("utf-8", "utf-8-sig"):
+        output += f"\n\n(The file uses the {encoding} encoding. It is kept when you edit it.)"
+    return ToolResult(True, output or "(The file is empty.)", metadata={
+        "path": str(p), "digest": digest(data), "size_bytes": len(data), "total_lines": total,
+        "showing_from": start, "showing_to": end, "extension": p.suffix})
+
+
+# ── Edits ───────────────────────────────────────────────────────────────────
+
+class Edit:
+    """A change that was fully worked out but not written yet."""
+
+    def __init__(self, path: pathlib.Path, before: bytes | None, text_before: str | None, text: str, encoding: str):
+        self.path, self.before = path, before
+        self.text_before, self.text = text_before, text
+        self.data = encode(text, encoding)
+        self.diff = make_diff(text_before or "", text, path.name)
+
+    @property
+    def changed(self) -> bool:
+        return self.before != self.data
+
+    def apply(self, complete: bool) -> ToolResult:
+        if self.before is None:
+            write_new(self.path, self.data)
+        elif self.changed:
+            replace_file(self.path, self.before, self.data)
+        ledger.written(self.path, self.data, complete)
+        return ToolResult(True, "", metadata={"diff": self.diff, "changed": self.changed, "path": str(self.path)})
+
+
+def make_diff(before: str, after: str, name: str) -> str:
+    """A unified diff that stays fast and readable for very large changes."""
+    old, new = before.splitlines(), after.splitlines()
+    start = 0
+    while start < min(len(old), len(new)) and old[start] == new[start]:
+        start += 1
+    end = 0
+    while end < min(len(old), len(new)) - start and old[-1 - end] == new[-1 - end]:
+        end += 1
+    changed_old, changed_new = len(old) - start - end, len(new) - start - end
+    if max(changed_old, changed_new) > 3000:
+        return f"@@ {name}: {changed_old} lines replaced by {changed_new} lines, starting at line {start + 1} @@"
+    # Comparing only the part that differs keeps the usual small edit instant.
+    first = max(start - 3, 0)
+    lines = difflib.unified_diff(old[first:len(old) - max(end - 3, 0)], new[first:len(new) - max(end - 3, 0)],
+                                 f"a/{name}", f"b/{name}", lineterm="")
+    def shift(match):
+        return f"@@ -{int(match[1]) + first}{match[2]} +{int(match[3]) + first}{match[4]} @@"
+    return "\n".join(re.sub(r"^@@ -(\d+)(\S*) \+(\d+)(\S*) @@$", shift, line) for line in lines)
+
+
+def plan_write(path: str, content: str, create_dirs: bool = True) -> Edit:
+    p = resolve(path)
+    if p.is_dir():
+        raise WorkspaceError(f"'{path}' is a directory.")
+    if not p.exists():
+        if not create_dirs and not p.parent.is_dir():
+            raise WorkspaceError(f"The folder '{p.parent}' does not exist. Use create_dirs=true to create it.")
+        if p.suffix.lower() in (".bat", ".cmd"):
+            content = with_newlines(content, "\r\n")  # cmd.exe needs CRLF.
+        return Edit(p, None, None, content, "utf-8")
+    before = p.read_bytes()
+    ledger.check(p, before, whole_file=True)
+    text_before, encoding = decode(before)
+    if "\n" in text_before:
+        content = with_newlines(content, main_newline(text_before))
+    return Edit(p, before, text_before, content, encoding)
+
+
+def plan_patch(path: str, old_str: str, new_str: str, occurrence: int = 0) -> Edit:
+    p = _existing_file(path)
+    if not old_str or occurrence < -1:
+        raise WorkspaceError("Invalid patch target or occurrence.")
+    before = p.read_bytes()
+    ledger.check(p, before, whole_file=False)
+    text, encoding = decode(before)
+    # The model sees and sends LF; match it against either line ending.
+    pattern = r"\r?\n".join(re.escape(part) for part in with_newlines(old_str, "\n").split("\n"))
+    matches = list(re.finditer(pattern, text))
+    if not matches:
+        raise WorkspaceError("The string 'old_str' was not found in the file. Nothing was written."
+                             + _similar_text(text, old_str))
+    if occurrence == 0 and len(matches) > 1:
+        lines = ", ".join(str(text.count("\n", 0, m.start()) + 1) for m in matches[:10])
+        raise WorkspaceError(f"Ambiguity: old_str matches {len(matches)} locations (lines {lines}). Include more "
+                             "surrounding text, or set occurrence to 1 for the first match, 2 for the second, "
+                             "or -1 for all.")
+    if occurrence > len(matches):
+        raise WorkspaceError(f"Requested occurrence {occurrence} but only {len(matches)} found.")
+    selected = matches if occurrence == -1 else [matches[max(occurrence - 1, 0)]]
+    pieces, position = [], 0
+    for match in selected:
+        # Follow the line endings of the replaced text; some files mix both.
+        newline = main_newline(match.group() if "\n" in match.group() else text)
+        pieces += [text[position:match.start()], with_newlines(new_str, newline)]
+        position = match.end()
+    return Edit(p, before, text, "".join(pieces) + text[position:], encoding)
+
+
+def _similar_text(text: str, wanted: str) -> str:
+    """Show the lines that match except for spaces, so the next attempt can copy them."""
+    lines = text.splitlines()
+    target = [line.strip() for line in wanted.strip("\r\n").splitlines()]
+    if not any(target):
+        return ""
+    stripped = [line.strip() for line in lines]
+    for index in range(len(lines) - len(target) + 1):
+        if stripped[index:index + len(target)] == target:
+            exact = "\n".join(lines[index:index + min(len(target), 30)])
+            return f" The same text exists at line {index + 1} with different spaces or indentation. Copy it exactly:\n{exact}"
+    return " Read the file again and copy the text exactly, without line numbers."
+
+
+def preview_edit(tool_name: str, args: dict) -> Edit | None:
+    """Work out an edit without writing, so the user can see it before approving."""
+    planner = {"write_file": plan_write, "patch_file": plan_patch}.get(tool_name)
+    return planner(**registry.coerce(tool_name, args)) if planner else None
+
+
+@tool("write_file", "Creates a file, or replaces the whole content of a file you have read completely. "
+                    "Creates missing folders if create_dirs=True.", RiskLevel.HIGH)
+def write_file(path: str, content: str, create_dirs: bool = True) -> ToolResult:
+    try:
+        edit = plan_write(path, content, create_dirs)
+        if create_dirs:
+            edit.path.parent.mkdir(parents=True, exist_ok=True)
+        result = edit.apply(complete=True)
+    except (WorkspaceError, OSError) as e:
+        return _failed("writing file", e)
+    result.output = f"File '{edit.path}' successfully written."
+    if "\n" not in content and content.count("\\n") > 2:
+        result.output += "\nWARNING: The content has literal \\n sequences and no real line breaks. Check that this is intended."
+    result.output += syntax_warning(edit.path, edit.text_before, edit.text)
+    return result
+
+
+@tool("patch_file", "Replaces old_str with new_str in a file. old_str must match exactly one place, without line numbers. "
+                    "For repeated text set occurrence: 1 = first match, 2 = second, -1 = all.", RiskLevel.HIGH)
+def patch_file(path: str, old_str: str, new_str: str, occurrence: int = 0) -> ToolResult:
+    try:
+        edit = plan_patch(path, old_str, new_str, occurrence)
+        result = edit.apply(complete=False)
+    except (WorkspaceError, OSError) as e:
+        return _failed("patching file", e)
+    result.output = (f"File '{edit.path}' successfully modified." if edit.changed else
+                     f"File '{edit.path}' was not changed: the new text is the same.")
+    result.output += syntax_warning(edit.path, edit.text_before, edit.text)
+    return result
+
+
+# ── Deletion ────────────────────────────────────────────────────────────────
+
+def _entry(path: str) -> pathlib.Path:
+    """Absolute path without following a final link: deleting must act on the link itself."""
+    if not isinstance(path, str) or not path.strip():
+        raise WorkspaceError("The path is empty. Nothing was deleted.")
+    p = pathlib.Path(os.path.abspath(os.path.expanduser(path)))
+    if not os.path.lexists(p):
+        raise WorkspaceError(f"'{path}' does not exist.")
+    return p
+
+
+def _remove_link(p: pathlib.Path):
+    if sys.platform == "win32" and os.path.isdir(p):
+        os.rmdir(p)  # Removes the junction or link, never its target.
+    else:
+        p.unlink()
+
+
+@tool("delete_file", "Deletes a single file. For a link, only the link is deleted.", RiskLevel.HIGH)
+def delete_file(path: str) -> ToolResult:
+    try:
+        p = _entry(path)
+        if is_link(p):
+            _remove_link(p)
+        elif p.is_dir():
+            raise WorkspaceError(f"'{path}' is a directory. Use delete_directory to delete folders.")
+        else:
+            p.unlink()
+    except (WorkspaceError, OSError) as e:
+        return _failed("deleting file", e)
+    ledger.forget(p)
+    return ToolResult(True, f"File '{p}' deleted.", metadata={"changed": True})
+
+
+@tool("delete_directory", "Deletes a folder and all its contents recursively. For a link, only the link is deleted.",
+      RiskLevel.HIGH)
+def delete_directory(path: str) -> ToolResult:
+    try:
+        p = _entry(path)
+        if is_link(p):
+            _remove_link(p)
+            return ToolResult(True, f"Link '{p}' deleted. Its target was not touched.", metadata={"changed": True})
+        if not p.is_dir():
+            raise WorkspaceError(f"'{path}' is not a directory.")
+        target = p.resolve()
+        for protected, name in ((pathlib.Path.cwd(), "the current project"), (pathlib.Path.home(), "the home folder")):
+            if protected.resolve().is_relative_to(target):
+                raise WorkspaceError(f"'{p}' is or contains {name}. Nothing was deleted.")
+    except (WorkspaceError, OSError) as e:
+        return _failed("deleting directory", e)
+
+    def allow_and_retry(function, item, _):
+        # Git marks its files read-only, and Windows refuses to delete those.
+        os.chmod(item, stat.S_IWRITE | stat.S_IREAD)
+        function(item)
+
+    handler = {"onexc" if sys.version_info >= (3, 12) else "onerror": allow_and_retry}
+    try:
+        shutil.rmtree(p, **handler)
+    except OSError as e:
+        return ToolResult(False, "", f"Error deleting directory: {e}. Part of its contents may already be deleted.",
+                          {"changed": True})
+    return ToolResult(True, f"Directory '{p}' and all its contents have been deleted.", metadata={"changed": True})
+
 
 @tool("get_project_tree", "Returns the folder tree. Automatically ignores heavy folders like node_modules.", RiskLevel.MEDIUM)
 def get_project_tree(path: str, max_depth: int = 4, ignore: list = None) -> ToolResult:
     try:
-        max_depth = int(max_depth)
-    except:
-        max_depth = 4
-    p = pathlib.Path(path).expanduser().resolve()
-    if not p.exists() or not p.is_dir():
-        return ToolResult(success=False, output="", error=f"Directory '{path}' not found.")
+        p = resolve(path)
+    except WorkspaceError as e:
+        return _failed("reading directory", e)
+    if not p.is_dir():
+        return ToolResult(False, "", f"Directory '{path}' not found.")
+    return ToolResult(True, project_tree(p, max_depth, ignore))
 
-    if _NATIVE:
-        try:
-            result = _native.get_project_tree(str(p), max_depth, list(ignore) if ignore else None)
-            return ToolResult(success=True, output=result)
-        except Exception as e:
-            pass  # fall through to Python impl
 
-    # ── Pure Python fallback ────────────────────────────────────
-    ignore_set = set(ignore) if ignore else set()
-    ignore_set.update(_DEFAULT_IGNORE)
-    tree_lines = []
-
-    def walk(directory, prefix="", depth=0):
-        if depth > max_depth:
-            return
-        try:
-            items = sorted(directory.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
-            items = [item for item in items if item.name not in ignore_set]
-            if len(items) > 100:
-                tree_lines.append(f"{prefix}└── [Too many items ({len(items)}), consider a more specific path]")
-                return
-            for index, item in enumerate(items):
-                is_last = (index == len(items) - 1)
-                connector = "└── " if is_last else "├── "
-                tree_lines.append(f"{prefix}{connector}{item.name}")
-                if item.is_dir():
-                    extension = "    " if is_last else "│   "
-                    walk(item, prefix + extension, depth + 1)
-        except PermissionError:
-            tree_lines.append(f"{prefix}└── [Access denied]")
-        except Exception as e:
-            tree_lines.append(f"{prefix}└── [Error: {str(e)}]")
-
-    tree_lines.append(p.name + "/")
-    walk(p)
-    return ToolResult(success=True, output="\n".join(tree_lines))
-
-registry.register(read_file)
-registry.register(write_file)
-registry.register(patch_file)
-registry.register(delete_file)
-registry.register(delete_directory)
-registry.register(get_project_tree)
+for _tool in (read_file, write_file, patch_file, delete_file, delete_directory, get_project_tree):
+    registry.register(_tool)

@@ -1,8 +1,8 @@
 from textual.screen import ModalScreen
-from textual.widgets import OptionList, Input, Label, Button, Select, RadioSet, RadioButton, Markdown, Link
+from textual.widgets import OptionList, Input, Label, Button, Select, RadioSet, RadioButton, Link
 from textual.containers import Vertical, Horizontal, ScrollableContainer
-from textual.binding import Binding
-from textual import on
+
+from config import SUGGESTED_MODELS
 
 MODAL_CSS = """
 ModalScreen {
@@ -198,11 +198,7 @@ class SetupWizardScreen(ModalScreen):
         "gemini": "✨  Google Gemini (Cloud)",
         "anthropic": "🧠  Anthropic Claude (Cloud)",
     }
-    DEFAULT_MODELS = {
-        "ollama": ["deepseek-coder:1.3b", "llama3", "codestral"],
-        "gemini": ["gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash"],
-        "anthropic": ["claude-3-5-sonnet-20240620", "claude-3-opus-20240229", "claude-3-haiku-20240307"],
-    }
+    DEFAULT_MODELS = SUGGESTED_MODELS
     NEEDS_KEY = {"openrouter", "gemini", "anthropic"}
 
     def __init__(self, config):

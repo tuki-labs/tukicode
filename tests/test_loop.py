@@ -100,7 +100,8 @@ async def test_text_tool_results_are_accepted_by_chat_apis():
     finally:
         await client.close()
     assert [m["role"] for m in OllamaClient("deepseek-coder:1.3b", 0, 10, False)._prepare_messages(messages)] == ["user", "user"]
-    assert OllamaClient("llama3.1:8b", 0, 10, False)._prepare_messages(messages) == messages
+    native = OllamaClient("llama3.1:8b", 0, 10, False)
+    assert [m["role"] for m in native._prepare_messages(messages)] == ["user", "tool"]
 
 
 @pytest.mark.asyncio
@@ -127,8 +128,19 @@ async def test_denied_approval_is_cancelled(loop):
 async def test_iteration_limit_never_reports_success(loop):
     loop._chat_and_stream = AsyncMock(side_effect=asyncio.TimeoutError)
     result = await loop.run_turn("task")
-    assert result.status == "limit_reached"
-    assert loop._chat_and_stream.await_count == 20
+    assert result.status == "timed_out"
+    assert loop._chat_and_stream.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_step_limit_asks_for_a_summary_without_tools(loop):
+    loop.config.agent.max_steps = 2
+    loop.config.agent.risk_level = "high"
+    loop._chat_and_stream = AsyncMock(side_effect=[tool_call(), tool_call(), "Half is done"])
+    result = await loop.run_turn("task")
+    assert result.status == "limit_reached" and str(result) == "Half is done"
+    messages, tools = loop._chat_and_stream.await_args.args
+    assert tools is None and not any(m["role"] == "tool" or m.get("tool_calls") for m in messages)
 
 
 def test_tool_schema_preserves_types_and_optional_arguments(loop):
@@ -164,15 +176,19 @@ def test_oversized_line_still_advances():
 
 @pytest.mark.asyncio
 async def test_compression_keeps_tool_results_with_their_call():
-    context = ConversationContext(10)
+    context = ConversationContext(700)
     context.messages = [{"role": "system", "content": "s"}] + [
-        {"role": "user", "content": "long text " * 20}, {"role": "assistant", "content": "a"},
+        {"role": "user", "content": "long text " * 300}, {"role": "assistant", "content": "a"},
+        {"role": "user", "content": "task"},
         {"role": "assistant", "content": None, "tool_calls": [{"id": str(i)} for i in range(5)]},
         *[{"role": "tool", "content": "r", "tool_call_id": str(i)} for i in range(5)]]
-    context.token_count = 100
+    context.recount()
     client = SimpleNamespace(chat=AsyncMock(return_value="summary"))
     await context.compress_if_needed(client)
-    assert [m["role"] for m in context.messages] == ["system", "system", "assistant"] + ["tool"] * 5
+    # The summary is not a system message, and the results still follow their call.
+    assert [m["role"] for m in context.messages] == ["system", "user", "user", "assistant"] + ["tool"] * 5
+    assert context.messages[2]["content"] == "task"
+    assert "summary" in context.messages[1]["content"]
 
 
 @pytest.mark.asyncio
@@ -193,7 +209,7 @@ async def test_slow_command_moves_to_background_without_ending_turn(loop, tmp_pa
         observation = get_process_output(pid, wait_seconds=20)  # One call waits for the end.
         assert "[Status: Finished]" in observation.output and "finished-ok" in observation.output
     finally:
-        _bg_processes.pop(pid)["process"].close()
+        _bg_processes.pop(pid).terminate()
 
 
 @pytest.mark.asyncio

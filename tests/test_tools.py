@@ -2,6 +2,7 @@ import pytest
 from pathlib import Path
 from tools.file_tools import read_file, write_file, patch_file
 from tools.search_tools import search_code, find_files
+from tools.workspace import ledger
 
 def test_read_file(tmp_path):
     f = tmp_path / "test.txt"
@@ -31,6 +32,8 @@ def test_patch_file(tmp_path):
     
     # Múltiples ocurrencias
     f.write_text("A B B", encoding="utf-8")
+    assert "changed since" in patch_file(path=str(f), old_str="B", new_str="X").error
+    ledger.clear()
     res = patch_file(path=str(f), old_str="B", new_str="X")
     assert res.success == False
     assert "Ambiguity" in res.error
@@ -56,19 +59,6 @@ def test_find_files(tmp_path):
     assert "b.py" in res.output
 
 
-def test_patch_ambiguity_never_reaches_native_writer(tmp_path, monkeypatch):
-    import tools.file_tools as file_tools
-    from unittest.mock import MagicMock
-    native = MagicMock()
-    monkeypatch.setattr(file_tools, "_NATIVE", True)
-    monkeypatch.setattr(file_tools, "_native", native)
-    f = tmp_path / "ambiguous.txt"
-    f.write_text("A B B", encoding="utf-8")
-    assert not patch_file(str(f), "B", "X").success
-    native.apply_patch.assert_not_called()
-    assert f.read_text(encoding="utf-8") == "A B B"
-
-
 def test_patch_explicit_all_matches(tmp_path):
     f = tmp_path / "all.txt"
     f.write_text("A B B", encoding="utf-8")
@@ -82,6 +72,8 @@ def test_edits_preserve_line_endings(tmp_path, eol):
     f.write_bytes(eol.join([b"uno", b"dos", b"tres", b""]))
     assert patch_file(str(f), "uno\ndos", "canción\nnueva").success
     assert f.read_bytes() == eol.join(["canción".encode(), b"nueva", b"tres", b""])
+    assert not write_file(str(f), "a\nb\n").success  # Never replace a file that was not read.
+    ledger.delivered(read_file(str(f)).metadata)
     assert write_file(str(f), "a\nb\n").success
     assert f.read_bytes() == eol.join([b"a", b"b", b""])
 
@@ -89,7 +81,7 @@ def test_edits_preserve_line_endings(tmp_path, eol):
 def test_patch_selects_occurrence_and_rejects_missing_one(tmp_path):
     f = tmp_path / "f.txt"
     f.write_bytes(b"A B B B")
-    assert patch_file(str(f), "B", "X", occurrence=1).success
+    assert patch_file(str(f), "B", "X", occurrence=2).success
     assert f.read_bytes() == b"A B X B"
     assert not patch_file(str(f), "B", "X", occurrence=5).success
     assert not patch_file(str(f), "missing", "X").success
@@ -97,7 +89,7 @@ def test_patch_selects_occurrence_and_rejects_missing_one(tmp_path):
 
 
 @pytest.mark.parametrize("content,expected", [
-    ("canción\\nfin", "canción\nfin"),
+    ("canción\\nfin", "canción\\nfin"),
     ('print("a\\nb")', 'print("a\\nb")'),
     ('{"texto":"línea\\notra"}', '{"texto":"línea\\notra"}'),
     ("a\nb", "a\nb"),

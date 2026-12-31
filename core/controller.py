@@ -1,4 +1,3 @@
-import asyncio
 from pathlib import Path
 from rich.text import Text
 
@@ -24,9 +23,10 @@ class TukiController:
         from agent.executor import Executor
 
         self.agent_loop = AgentLoop(config, client, registry, context, display)
-        self.planner_state = PlannerState()
+        self.planner_state = PlannerState.for_workspace(Path.cwd())
         self.planner_state.load()
         self.planner = Planner(client, display)
+        self.planner.stopping = self.agent_loop._stopping
         self.executor = Executor(self.agent_loop, self.planner_state, display, config=config)
 
         # Background output reaches the live console through this display.
@@ -45,6 +45,8 @@ class TukiController:
             self.display.show_error("The previous operation is still running or stopping.")
             return
         self._processing = True
+        from tools.shell_tools import clear_stop
+        clear_stop()
         self.agent_loop._stop_requested = False
         self.display.should_stop = False
         try:
@@ -70,15 +72,8 @@ class TukiController:
             plan = await self.planner.generate_plan(text, str(Path.cwd()))
             self.planner_state.set_plan(plan)
             
-            plan_str = "\n".join([f"{s['id']}. {s['description']}" for s in self.planner_state.state["plan"]])
-            self.display.print(Text(f"Proposed Plan:\n{plan_str}"))
-            
-            if hasattr(self.display, "confirm_async"):
-                confirm = await self.display.confirm_async("Do you want to execute this plan? (y/n)")
-            else:
-                confirm = False
-                
-            if confirm:
+            self.display.print(Text(f"Proposed Plan:\n{self._plan_text()}"))
+            if await self.display.confirm_async("Do you want to execute this plan?"):
                  self.display.print("Starting execution...")
                  await self.executor.execute_plan()
             else:
@@ -87,20 +82,27 @@ class TukiController:
         except Exception as e:
             self._handle_error(e)
 
+    def _plan_text(self) -> str:
+        marks = {"completed": " (done)", "failed": " (failed)"}
+        return "\n".join(f"{s['id']}. {s['description']}{marks.get(s['status'], '')}"
+                         for s in self.planner_state.state["plan"])
+
     async def _run_build(self, text: str):
         try:
             # Resume only plans whose execution was started. A rejected or never
             # confirmed plan may remain on disk and must not run here.
             started = self.planner_state.state["status"] in ("building", "paused", "blocked")
-            if not started or not self.planner_state.get_pending_steps():
+            resume = False
+            if started and self.planner_state.get_pending_steps():
+                self.display.print(Text(f"There is an unfinished plan:\n{self._plan_text()}"))
+                resume = await self.display.confirm_async(
+                    "Resume this plan? Answer no to discard it and make a new plan for your message.")
+            if not resume:
                 plan = await self.planner.generate_plan(text, str(Path.cwd()))
                 self.planner_state.set_plan(plan)
 
                 # Show the plan before executing (no confirmation needed in Build Mode)
-                plan_str = "\n".join(
-                    [f"{s['id']}. {s['description']}" for s in self.planner_state.state["plan"]]
-                )
-                self.display.print(Text(f"Auto-generated Plan:\n{plan_str}\n"))
+                self.display.print(Text(f"Auto-generated Plan:\n{self._plan_text()}\n"))
 
             self.display.print("Starting execution directly...")
             await self.executor.execute_plan()
@@ -115,20 +117,17 @@ class TukiController:
             self.display.show_error(str(e))
 
     def stop_agent(self):
-        """Stops the currently running agent loop or executor."""
+        """Stops the current model request and command, and does not start the next one."""
+        from tools.shell_tools import request_stop
+        request_stop()
         self.agent_loop._stop_requested = True
         self.display.should_stop = True
 
-    def switch_model(self, provider: str, model_name: str = None):
+    def switch_model(self, provider: str, model_name: str = None, persist: bool = True):
         """
         Switches the active LLM client based on the provider and model name.
-        This logic is now in the controller, keeping the UI clean.
+        Each provider's library is imported only when it is used: they are slow to load.
         """
-        from agent.ollama_client import OllamaClient
-        from agent.openrouter_client import OpenRouterClient
-        from agent.gemini_client import GeminiClient
-        from agent.anthropic_client import AnthropicClient
-
         section = getattr(self.config, provider, None)  # Cloud providers only.
         model_name = model_name or (section.model if section else self.config.model.name)
         temp = self.config.model.temperature
@@ -138,33 +137,35 @@ class TukiController:
         if provider == "gemini":
             if not self.config.gemini.api_key:
                 raise ValueError("Gemini API Key is missing.")
+            from agent.gemini_client import GeminiClient
             new_client = GeminiClient(
                 model_name, temp, max_t, stream, self.config.gemini.api_key
             )
         elif provider == "anthropic":
             if not self.config.anthropic.api_key:
                 raise ValueError("Anthropic API Key is missing.")
+            from agent.anthropic_client import AnthropicClient
             new_client = AnthropicClient(
                 model_name, temp, max_t, stream, self.config.anthropic.api_key
             )
         elif provider == "openrouter":
             if not self.config.openrouter.api_key:
                 raise ValueError("OpenRouter API Key is missing.")
+            from agent.openrouter_client import OpenRouterClient
             new_client = OpenRouterClient(
                 model_name, temp, max_t, stream, self.config.openrouter.api_key
             )
         else: # ollama
-            new_client = OllamaClient(model_name, temp, max_t, stream)
-            # We don't check availability here to avoid blocking UI thread if not async,
-            # but usually it's fine.
+            from agent.ollama_client import OllamaClient
+            new_client = OllamaClient(model_name, temp, max_t, stream, self.config.model.context_window)
 
         # Only adopt the selection once its client could be created.
-        self.config.model.name = model_name
-        self.config.model.provider = provider
-        if section:
-            section.model = model_name
         self.update_client(new_client)
-        self.config.save()
+        if persist:
+            self.config.model.provider = provider
+            if section:
+                section.model = model_name
+            self.config.change("model", "name", model_name)
         return new_client
 
     def update_client(self, new_client):
@@ -174,11 +175,15 @@ class TukiController:
         self.planner.llm_client = new_client
 
     def save_session(self):
-        """Saves the current conversation to history."""
+        """Saves the current conversation to history. Returns False if there was nothing to save."""
+        messages = self.context.get_messages()
+        if not self.config.history.save_conversations or not any(m["role"] == "user" for m in messages):
+            return False
         from config import get_app_dir
         db_path = get_app_dir() / "data" / "history.db"
         # Remember the row so saving again updates it instead of duplicating it.
         self.session_id = self.agent_loop.save_to_history(str(db_path), session_id=self.session_id)
+        return True
 
     def save_setup(self, provider: str, model_name: str, api_key: str):
         from agent.onboarding import configured_copy
@@ -200,11 +205,12 @@ class TukiController:
         if not db_path.exists():
             return []
         conn = sqlite3.connect(str(db_path))
-        c = conn.cursor()
-        c.execute("SELECT id, date, title, model FROM history ORDER BY id DESC LIMIT ?", (limit,))
-        rows = c.fetchall()
-        conn.close()
-        return rows
+        try:
+            return conn.execute("SELECT id, date, title, model FROM history ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        except sqlite3.Error:
+            return []  # No conversation has been saved yet.
+        finally:
+            conn.close()
 
     def get_available_models(self):
         models = {
@@ -215,8 +221,9 @@ class TukiController:
         }
         try:
             import ollama
-            for m in ollama.list().get('models', []):
-                models["ollama"].append(m.get('model') or m['name'])
+            # A short limit: an unreachable server must not hold up the cloud models.
+            for m in ollama.Client(timeout=3).list().models:
+                models["ollama"].append(m.model)
         except Exception:
             pass
         return models

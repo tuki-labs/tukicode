@@ -2,7 +2,6 @@ import sys
 import os
 import typer
 import asyncio
-from pathlib import Path
 
 # Soporte para PyInstaller (empaquetado)
 if getattr(sys, 'frozen', False):
@@ -14,20 +13,18 @@ else:
 
 sys.path.insert(0, base_path)
 
-from config import load_config, get_app_dir, save_config, Config
+from config import SUGGESTED_MODELS, ConfigError, get_app_dir, load_config, reset_config, save_config
 from integrations import load_integrations
-from agent.ollama_client import OllamaClient
-from agent.openrouter_client import OpenRouterClient
 from tools.registry import registry as tool_registry
 from agent.context import ConversationContext
-from agent.loop import AgentLoop
 from ui.display import TukiDisplay
 from ui.app import TukiApp
 from enum import Enum
 
-class ConfigComponent(str, Enum):
-    OLLAMA = "ollama"
-    OPENROUTER = "openrouter"
+class Risk(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
 
 app = typer.Typer(help="TukiCode - CLI Programming Agent")
 
@@ -39,8 +36,8 @@ def start(ctx: typer.Context):
 
 @app.command("chat", help="Starts an interactive session with the TukiCode agent.")
 def chat(session_id: int = typer.Argument(None, help="ID of a previous session to resume"),
-         model: str = typer.Option(None, "--model", "-m", help="Override model"),
-         risk: str = typer.Option(None, "--risk", "-r", help="Override risk level")):
+         model: str = typer.Option(None, "--model", "-m", help="Model of the current provider, for this session only"),
+         risk: Risk = typer.Option(None, "--risk", "-r", help="Highest tool risk allowed, for this session only")):
     first_run = not (get_app_dir() / "tukicode.toml").exists()
     config = load_config()
     setup_ran = False
@@ -51,9 +48,9 @@ def chat(session_id: int = typer.Argument(None, help="ID of a previous session t
         setup_ran = True
     
     if model:
-        config.model.name = model
+        config.override("model", "name", model)
     if risk:
-        config.agent.risk_level = risk
+        config.override("agent", "risk_level", risk.value)
 
     if config.model.provider == "openrouter" and (not setup_ran or model):
         from agent.onboarding import validate_openrouter_setup, SetupCheckError
@@ -90,7 +87,7 @@ def chat(session_id: int = typer.Argument(None, help="ID of a previous session t
     app_controller = TukiController(config, None, tool_registry, context, display, session_id=session_id)
     
     try:
-        app_controller.switch_model(config.model.provider, model or config.model.name)
+        app_controller.switch_model(config.model.provider, config.model.name, persist=False)
     except Exception as e:
         display.show_error(str(e))
         raise typer.Exit(1)
@@ -103,13 +100,15 @@ def chat(session_id: int = typer.Argument(None, help="ID of a previous session t
             display.show_error(f"Session ID {session_id} not found or could not be loaded.")
             raise typer.Exit(1)
             
+    for notice in config.notices:
+        display.print(notice)
     try:
         app_ui.run()
     finally:
-        db_path = base_dir / "data" / "history.db"
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        app_controller.save_session()
-        print(f"\nConversation saved. Total session tokens: {context.token_count}")
+        from tools.shell_tools import stop_all
+        stop_all()
+        if app_controller.save_session():
+            print(f"\nConversation saved. Continue it with: tuki chat {app_controller.session_id}")
 
 
 @app.command("config", help="Shows or modifies the system configuration. Use --setup to open an interactive wizard.")
@@ -119,8 +118,15 @@ def show_config(setup: bool = typer.Option(False, "--setup", "-s", help="Open in
     from rich.panel import Panel
     from rich import box
 
-    config = load_config()
     console = Console()
+    try:
+        config = load_config()
+    except ConfigError:
+        if not setup:
+            raise
+        copy = reset_config()
+        console.print(f"[yellow]The configuration file could not be read. It was kept as {copy.name}.[/yellow]")
+        config = load_config()
 
     if setup:
         # ── Universal Interactive Wizard ──────────────────────────────
@@ -170,11 +176,6 @@ def show_config(setup: bool = typer.Option(False, "--setup", "-s", help="Open in
             api_key = ""
 
         # Step 3 — Model
-        DEFAULT_MODELS = {
-            "ollama":      ["deepseek-coder:1.3b", "llama3", "codestral"],
-            "gemini":      ["gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash"],
-            "anthropic":   ["claude-3-5-sonnet-20240620", "claude-3-opus-20240229"],
-        }
         step_n = "Step 3" if provider_id in NEEDS_KEY else "Step 2"
         console.print(f"\n[bold]{step_n} — Model:[/bold]")
         if provider_id == "openrouter":
@@ -204,12 +205,11 @@ def show_config(setup: bool = typer.Option(False, "--setup", "-s", help="Open in
                         current_model = None
                         console.print("This model will not be saved. Choose another from the list.")
         else:
-            defaults = DEFAULT_MODELS.get(provider_id, [])
-            if defaults:
-                console.print("  Suggested models:")
-                for m in defaults:
-                    console.print(f"    • {m}")
-            current_model = config.model.name
+            defaults = SUGGESTED_MODELS[provider_id]
+            console.print("  Suggested models:")
+            for m in defaults:
+                console.print(f"    • {m}", highlight=False)
+            current_model = config.model.name if config.model.provider == provider_id else defaults[0]
             model_name = typer.prompt(f"\n  Model name", default=current_model)
 
         # Save
@@ -244,7 +244,8 @@ def show_config(setup: bool = typer.Option(False, "--setup", "-s", help="Open in
     elif config.model.provider == "gemini":   has_key = bool(config.gemini.api_key)
     elif config.model.provider == "anthropic": has_key = bool(config.anthropic.api_key)
 
-    key_status = "[green]✓ Set[/green]" if has_key else "[red]✗ Missing[/red]"
+    key_status = ("not needed" if config.model.provider == "ollama" else
+                  "[green]✓ Set[/green]" if has_key else "[red]✗ Missing[/red]")
 
     console.print(Panel(
         f"[bold cyan]{active_provider}[/bold cyan]  ·  [white]{active_model}[/white]  ·  API Key: {key_status}",
@@ -259,9 +260,8 @@ def show_config(setup: bool = typer.Option(False, "--setup", "-s", help="Open in
     tbl.add_column("Value", style="white")
     tbl.add_row("Risk Level",     f"[{'red' if config.agent.risk_level.upper() == 'HIGH' else 'yellow' if config.agent.risk_level.upper() == 'MEDIUM' else 'green'}]{config.agent.risk_level}[/]")
     tbl.add_row("Autonomy",       config.agent.autonomy_level)
-    tbl.add_row("Language",       config.agent.language)
-    tbl.add_row("Stream",         "Yes" if config.agent.stream else "No")
-    tbl.add_row("Think Aloud",    "Yes" if config.agent.think_aloud else "No")
+    tbl.add_row("Steps per turn", str(config.agent.max_steps))
+    tbl.add_row("Save history",   "Yes" if config.history.save_conversations else "No")
     tbl.add_row("Context Window", f"{config.model.context_window:,} tokens")
     tbl.add_row("Max Tokens",     f"{config.model.max_tokens:,}")
     tbl.add_row("Temperature",    str(config.model.temperature))
@@ -320,6 +320,8 @@ def list_models():
     config = load_config()
     display = TukiDisplay()
     
+    from agent.ollama_client import OllamaClient
+
     async def local_models():
         client = OllamaClient(config.model.name, 0, 0, False)
         return await client.list_models() if await client.is_available() else None
@@ -346,7 +348,11 @@ def list_models():
                               highlight=False)
 
 def main():
-    app()
+    try:
+        app()
+    except ConfigError as error:
+        print(f"Configuration error in {error}", file=sys.stderr)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

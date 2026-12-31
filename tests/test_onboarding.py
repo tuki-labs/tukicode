@@ -130,7 +130,7 @@ def test_no_argument_first_run_guides_setup_before_opening_chat(tmp_path, monkey
     class Controller:
         def __init__(self, *args, **kwargs):
             pass
-        def switch_model(self, provider, model):
+        def switch_model(self, provider, model, persist=True):
             assert validated == ["vendor/good"]
             assert provider == "openrouter" and model == "vendor/good"
         def save_session(self):
