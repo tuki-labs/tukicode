@@ -431,7 +431,7 @@ class AgentLoop:
                     self._merge_delta(message, chunk)
 
         try:
-            text = await self.display.stream_response(chunks())
+            text = await self.display.stream_response(chunks(), text_calls=bool(tools) and not self._native)
         finally:
             await stream.aclose()
         if message.get("tool_calls"):

@@ -185,6 +185,15 @@ class TukiController:
         self.session_id = self.agent_loop.save_to_history(str(db_path), session_id=self.session_id)
         return True
 
+    def new_session(self) -> bool:
+        """Save the conversation and start another. Returns whether there was something to save."""
+        from tools.workspace import ledger
+        saved = self.save_session()
+        self.context.clear()
+        self.session_id = None
+        ledger.clear()
+        return saved
+
     def save_setup(self, provider: str, model_name: str, api_key: str):
         from agent.onboarding import configured_copy
         original_config, original_client = self.config, self.client

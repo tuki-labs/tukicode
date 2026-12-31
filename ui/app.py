@@ -1,16 +1,30 @@
-from textual.app import App, ComposeResult
-from textual.widgets import Header, Footer, Input, RichLog, Static, DirectoryTree, Tabs, Tab
-from textual.widgets.option_list import Option
-from textual.containers import Horizontal, Vertical
-from textual.binding import Binding
-from textual.css.query import NoMatches
-from rich.markdown import Markdown
-from rich.text import Text
-from agent_icon import TukiAnimation
 import asyncio
-from ui.screens import ModelSelectScreen, ApiKeyScreen
+import os
+import re
+import time
+
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
+from textual.screen import ModalScreen
+from textual.widgets import DirectoryTree, Footer, Header, RichLog, Static, Tab, Tabs
+from textual.widgets.option_list import Option
+
+from agent.context import NOTE
+from agent_icon import TukiAnimation
+from ui.screens import ApiKeyScreen, ModelSelectScreen
+from ui.text import render_reply, safe_text
+from ui.widgets import ChatLog, Prompt
+
+ASK = "Ask anything...  (Enter sends, Ctrl+J adds a line)"
+YES, NO = ("y", "yes", "s", "si", "sí"), ("n", "no")
+NOTICE = "#b4b4b4"  # Quieter than replies, but still easy to read on the dark background.
+
 
 class TukiApp(App):
+    TITLE = "TukiCode"
     CSS = """
     Screen {
         background: #0a0a0a;
@@ -37,8 +51,12 @@ class TukiApp(App):
         margin-top: 1;
         scrollbar-size: 1 1;
     }
+    #left-panel.hidden, #mascot-container.hidden {
+        display: none;
+    }
     #chat-area {
         height: 1fr;
+        width: 1fr;
         border: solid #333;
         background: #0d0d0d;
         margin: 1 1 0 0;
@@ -51,6 +69,9 @@ class TukiApp(App):
         margin: 1 1 0 0;
         display: block;
     }
+    #file-explorer:focus, #chat-area:focus-within, #console-area:focus-within {
+        border: solid #4fc3f7;
+    }
     #console-area.hidden {
         display: none;
     }
@@ -60,15 +81,20 @@ class TukiApp(App):
         scrollbar-size: 1 1;
         background: transparent;
     }
-    #active-response {
+    #active-area {
         display: none;
         padding: 0 2 1 2;
         background: transparent;
         color: #ffffff;
         height: auto;
-        max-height: 15;
+        max-height: 50%;
+        scrollbar-size: 1 1;
     }
-    #active-response.visible {
+    #active-response, #thinking-panel {
+        height: auto;
+        background: transparent;
+    }
+    #active-area.visible, #thinking-area.visible {
         display: block;
     }
     #chat-log {
@@ -78,30 +104,42 @@ class TukiApp(App):
         background: transparent;
         padding: 1 2;
     }
-    #thinking-panel {
+    #thinking-area {
         height: auto;
         max-height: 10;
-        border: solid #2a2a1a;
+        border: solid #55552a;
         background: #111100;
-        color: #aaaa55;
+        color: #c8c878;
         display: none;
         margin: 0 1;
         padding: 0 1;
+        scrollbar-size: 1 1;
     }
-    #thinking-panel.visible {
-        display: block;
-    }
-   
     #input-bar {
-        height: 3;
-        border: solid #444;
+        height: auto;
+        min-height: 3;
+        max-height: 10;
+        border: solid #666;
         background: #111;
         margin: 0 1 1 1;
+        padding: 0 1;
         color: #ffffff;
+    }
+    #input-bar .text-area--placeholder {
+        color: #a0a0a0;
+    }
+    #input-bar:focus {
+        border: solid #4fc3f7;
+    }
+    #input-bar.locked {
+        border: solid #888;
+    }
+    #input-bar.confirm {
+        border: heavy yellow;
     }
     .console-header {
         background: #1a1a2a;
-        color: #ff00ff;
+        color: #ff87ff;
         padding: 0 1;
         text-align: center;
         height: 1;
@@ -109,15 +147,15 @@ class TukiApp(App):
     #status-bar {
         height: 1;
         background: #1a1a1a;
-        color: #666;
+        color: #b4b4b4;
         padding: 0 1;
     }
     """
 
     BINDINGS = [
-        Binding("ctrl+c", "quit", "Exit"),
+        Binding("ctrl+c", "interrupt", "Stop / Exit", priority=True),
         Binding("/", "focus_input", "Focus Input"),
-        Binding("ctrl+l", "clear_chat", "Clear Chat"),
+        Binding("ctrl+l", "clear_chat", "Clear Screen"),
         Binding("ctrl+s", "stop_agent", "Stop Agent"),
         Binding("ctrl+b", "toggle_console", "Toggle Console"),
         Binding("ctrl+up", "recall_message", "Previous Message", show=False, priority=True),
@@ -135,6 +173,12 @@ class TukiApp(App):
         self._is_running = False
         self.session_title = None
         self._last_user_message = None
+        self._last_assistant_response = ""
+        self._pending_question = None
+        self._draft = ""
+        self._exit_requested_at = 0.0
+        self._last_frame = None
+        self._console_choice = None  # What the user chose with Ctrl+B; None follows the window size.
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -146,46 +190,64 @@ class TukiApp(App):
         with Horizontal(id="main-container"):
             with Vertical(id="left-panel"):
                 yield Static(id="mascot-container")
-                yield DirectoryTree("./", id="file-explorer")
+                yield DirectoryTree(os.getcwd(), id="file-explorer")
             with Vertical(id="chat-area"):
-                yield RichLog(id="chat-log", wrap=True, highlight=True, markup=True)
-                yield Static("", id="active-response")
+                yield ChatLog(id="chat-log")
+                with VerticalScroll(id="active-area"):
+                    yield Static("", id="active-response")
             with Vertical(id="console-area"):
                 yield Static("[bold cyan]LIVE CONSOLE[/bold cyan]", classes="console-header")
                 yield RichLog(id="console-log", wrap=False, highlight=False, markup=False)
-        yield Static("", id="thinking-panel")
-        yield Input(placeholder="Ask anything...", id="input-bar")
+        with VerticalScroll(id="thinking-area"):
+            yield Static("", id="thinking-panel")
+        yield Prompt(placeholder=ASK, id="input-bar")
         yield Static("Initializing...", id="status-bar")
         yield Footer()
 
     def on_mount(self) -> None:
-        self.set_interval(0.12, self.update_mascot)
+        self.update_mascot()
+        if self.animation_level != "none" and self.controller.config.agent.animations:
+            self.set_interval(0.12, self.update_mascot)
         self.update_status()
         self.query_one("#input-bar").focus()
-        
-        # Restaurar historial si existe
+
         messages = self.controller.context.get_messages()
         if len(messages) > 1:
             self.add_message("system", f"--- Restored Session {self.controller.session_id} ---")
             for msg in messages:
-                role = msg.get("role")
                 content = msg.get("content")
-                if role == "system" and "TukiCode" in (content or ""):
-                    continue
-                if content:
-                    self.add_message(role, Text(content) if role == "system" else content)
-            self.add_message("system", "-------------------------------")
+                if msg.get("role") in ("user", "assistant") and content and not content.startswith(NOTE):
+                    self.add_message(msg["role"], content)
+            self.add_message("system", "--- End of the restored messages ---")
         else:
-            self.add_message("system", "Welcome to TukiCode! Type your message below.")
+            self.add_message("system", "Welcome to TukiCode! Type your message below, or /help for the commands.")
 
-    def update_mascot(self) -> None:
-        from rich.text import Text
-        frame = self.anim.get_current_frame()
+    def on_resize(self, event) -> None:
+        self._arrange(event.size.width, event.size.height)
+
+    def _arrange(self, width: int, height: int) -> None:
+        """Give the chat the space it needs before showing the side panels."""
         try:
+            console, left = self.query_one("#console-area"), self.query_one("#left-panel")
             mascot = self.query_one("#mascot-container")
         except NoMatches:
-            return  # The timer can fire once more while the interface closes.
-        mascot.update(Text.from_ansi("\n".join(frame)))
+            return
+        show_console = width >= 150 if self._console_choice is None else self._console_choice
+        console_width = min(60, width // 2) if show_console else 0
+        console.set_class(not show_console, "hidden")
+        console.styles.width = console_width or 60
+        left.set_class(width - console_width - 39 < 50, "hidden")
+        mascot.set_class(height < 34, "hidden")
+
+    def update_mascot(self) -> None:
+        frame = "\n".join(self.anim.get_current_frame())
+        if frame == self._last_frame:
+            return
+        self._last_frame = frame
+        try:
+            self.query_one("#mascot-container").update(Text.from_ansi(frame))
+        except NoMatches:
+            pass  # The timer can fire once more while the interface closes.
 
     def update_status(self) -> None:
         model = self.controller.config.model.name
@@ -202,7 +264,7 @@ class TukiApp(App):
                 step_info = f" | Plan: {step}/{total}"
 
         status = f"Mode: {mode} | Model: {model} | Tokens: {tokens} | Autonomy: {autonomy}{step_info}"
-        self._show_status(Text(status))
+        self._show_status(safe_text(status))
 
     def _show_status(self, content: Text) -> None:
         try:
@@ -210,87 +272,112 @@ class TukiApp(App):
         except NoMatches:
             pass  # Events can still arrive while the interface closes.
 
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
+    # ── Messages ────────────────────────────────────────────────────────────
+
+    async def on_prompt_submitted(self, event: Prompt.Submitted) -> None:
         text = event.value.strip()
         if not text:
             return
-        
-        if self._is_running and not self._confirm_future:
-            return
-            
-        event.input.value = ""
-        
+        prompt = self.query_one("#input-bar", Prompt)
+
         if self._confirm_future:
-            if text.lower() in ["y", "yes", "s", "si"]:
-                self._confirm_future.set_result(True)
-            else:
-                self._confirm_future.set_result(False)
+            answer = text.lower().rstrip(".!")
+            if answer in YES + NO:
+                prompt.value = ""
+                if not self._confirm_future.done():
+                    self._confirm_future.set_result(answer in YES)
+            else:  # Never guess: a typo must not approve or refuse an action.
+                self.add_message("system", "Please answer y (yes) or n (no). Your text was not sent.")
             return
 
-        if text.startswith("/"):
+        command = text.split()[0] if text.startswith("/") else ""
+        if self._is_running and command not in ("/help", "/copy", "/history", "/exit"):
+            self.add_message("system", "TukiCode is still working. Your text stays here; send it when it finishes, "
+                                       "or press Ctrl+S to stop.")
+            return
+        prompt.value = ""
+        if command and "\n" not in text and "/" not in command[1:]:
             await self.handle_command(text)
             return
-
         self._last_user_message = text
         self.add_message("user", text)
         self._is_running = True
         self._set_input_locked(True)
-        
+
         async def run_task():
             try:
                 await self.controller.process_input(text)
             finally:
                 self._is_running = False
-                self._set_input_locked(False)
-                self.update_status()
+                self.call_later(self._finish_turn)
+        self._task = asyncio.create_task(run_task())
 
-        asyncio.create_task(run_task())
+    def _finish_turn(self):
+        """Leave nothing on screen that looks as if the agent were still working."""
+        if self._is_running:
+            return  # The next message was sent before this ran.
+        try:
+            self.set_thinking("", False)
+            self.finish_streaming("assistant", "")
+        except NoMatches:
+            return
+        self._set_input_locked(False)
+        self.update_status()
 
     async def confirm_prompt(self, message: str | Text, color: str = "yellow") -> bool:
-        self.add_message("system", Text.assemble("⚠️ ", message, style=f"bold {color}"))
-        input_bar = self.query_one("#input-bar")
-        input_bar.placeholder = "Confirm? (y/n) >"
-        input_bar.styles.border = ("solid", color)
-        self._confirm_future = asyncio.get_event_loop().create_future()
+        prompt = self.query_one("#input-bar", Prompt)
+        self._pending_question = Text.assemble("⚠️ ", safe_text(message), style=f"bold {color}")
+        self._confirm_future = asyncio.get_running_loop().create_future()
+        # A half-written message must not be taken for the answer.
+        self._draft, prompt.value = prompt.value, ""
+        prompt.placeholder = "Type y (yes) or n (no) and press Enter"
+        prompt.add_class("confirm")
+        self.query_one("#chat-log", ChatLog).add(self._pending_question, important=True)
+        prompt.focus()
+        self.bell()
         try:
             return await self._confirm_future
         finally:
-            input_bar.placeholder = "Ask anything..."
-            input_bar.styles.border = ("solid", "#444")
-            self._confirm_future = None
+            self._confirm_future = self._pending_question = None
+            prompt.remove_class("confirm")
+            prompt.value, self._draft = self._draft, ""
+            self._set_input_locked(self._is_running)
+            self.query_one("#chat-log", ChatLog).follow()
 
-    async def on_directory_tree_file_selected(self, event: DirectoryTree.FileSelected) -> None:
-        if self._is_running:
+    def on_directory_tree_file_selected(self, event: DirectoryTree.FileSelected) -> None:
+        """Add the path to the message being written; nothing is sent yet."""
+        if self._confirm_future:
             return
-        path = str(event.path)
-        self.add_message("system", Text.assemble("Analyzing file: ", (path, "cyan")))
-        user_text = f"Read and analyze the file: {path}"
-        self.add_message("user", user_text)
-        self._is_running = True
-        self._set_input_locked(True)
-        
-        async def run_task():
-            try:
-                await self.controller.process_input(user_text)
-            finally:
-                self._is_running = False
-                self._set_input_locked(False)
-                self.update_status()
-        
-        asyncio.create_task(run_task())
+        path = os.path.relpath(event.path)
+        path = f'"{path}"' if " " in path else path
+        prompt = self.query_one("#input-bar", Prompt)
+        space = "" if not prompt.value or prompt.value[-1].isspace() else " "
+        prompt.value += f"{space}{path} "
+        prompt.focus()
+
+    # ── Commands ────────────────────────────────────────────────────────────
 
     async def handle_command(self, text):
+        try:
+            await self._run_command(text)
+        except Exception as error:
+            self.add_message("error", f"{text.split()[0]} failed: {error}")
+
+    async def _run_command(self, text):
         parts = text.split()
-        if not parts: return
         cmd = parts[0]
         args = parts[1:]
 
         if cmd == "/exit":
-            self.controller.save_session()
-            self.exit()
+            self.action_quit_app()
         elif cmd == "/clear":
-            self.query_one("#chat-log").clear()
-            self.add_message("system", "Chat cleared.")
+            self.action_clear_chat()
+        elif cmd == "/new":
+            saved = self.controller.new_session()
+            self.query_one("#chat-log", ChatLog).erase()
+            self._last_assistant_response = ""
+            self.add_message("system", "New conversation started."
+                             + (" The previous one was saved; see /history." if saved else ""))
         elif cmd == "/help":
             self.add_message("assistant", Text.from_markup(
 """[bold cyan]─── TukiCode Commands ───[/bold cyan]
@@ -301,10 +388,19 @@ class TukiApp(App):
 [bold magenta]/autonomy[/bold magenta] [dim]\\[low|medium|high][/dim]→ Set confirmation level
 [bold magenta]/risk[/bold magenta] [dim]\\[low|medium|high][/dim]    → Set the highest tool risk allowed
 [bold magenta]/history[/bold magenta]                → Show past sessions
-[bold magenta]/clear[/bold magenta]                  → Clear chat log
-[bold magenta]/copy[/bold magenta]                   → Copy last code block
+[bold magenta]/new[/bold magenta]                    → Start a new conversation
+[bold magenta]/clear[/bold magenta]                  → Clear the screen; the conversation continues
+[bold magenta]/copy[/bold magenta] [dim]\\[n|all][/dim]           → Copy the last code block, block n, or the whole reply
 [bold magenta]/site[/bold magenta]                   → Open TukiCode website
 [bold magenta]/exit[/bold magenta]                   → Exit TukiCode
+
+[bold cyan]─── Keys ───[/bold cyan]
+
+[bold magenta]Enter[/bold magenta] send   [bold magenta]Ctrl+J[/bold magenta] new line   [bold magenta]Ctrl+↑[/bold magenta] previous message
+[bold magenta]PageUp / PageDown[/bold magenta] scroll the chat while you write
+[bold magenta]Tab / Shift+Tab[/bold magenta] move between panels   [bold magenta]/[/bold magenta] return to the message box
+[bold magenta]Ctrl+S[/bold magenta] stop the agent   [bold magenta]Ctrl+C[/bold magenta] copy, stop, or press twice to exit
+[bold magenta]Ctrl+B[/bold magenta] show or hide the console   [bold magenta]Ctrl+L[/bold magenta] clear the screen
 """))
         elif cmd == "/setup":
             self._open_setup_wizard()
@@ -313,15 +409,11 @@ class TukiApp(App):
             webbrowser.open("https://tukicode.site")
             self.add_message("system", "Opening TukiCode website...")
         elif cmd == "/copy":
-            self.action_copy_code()
+            self._copy(args[0] if args else "")
         elif cmd == "/model":
             if not args:
-                options = self.get_model_options()
-                def select_callback(choice_id):
-                    if choice_id and ":" in str(choice_id):
-                        provider, model_name = str(choice_id).split(":", 1)
-                        self.handle_provider_switch(provider.lower(), model_name)
-                self.push_screen(ModelSelectScreen(options), select_callback)
+                self.add_message("system", "Loading the available models...")
+                self.run_worker(self._choose_model(), group="models", exclusive=True)
             else:
                 new_model = args[0]
                 provider = self.controller.guess_provider(new_model)
@@ -359,24 +451,37 @@ class TukiApp(App):
         "/autonomy": "→ Set autonomy    [low|medium|high]",
         "/risk":     "→ Set risk limit  [low|medium|high]",
         "/history":  "→ Show past sessions",
-        "/clear":    "→ Clear chat log",
-        "/copy":     "→ Copy last code block",
+        "/new":      "→ Start a new conversation",
+        "/clear":    "→ Clear the screen",
+        "/copy":     "→ Copy code       [n|all]",
         "/site":     "→ Open website",
         "/help":     "→ Show all commands",
         "/exit":     "→ Exit TukiCode",
     }
 
-    def on_input_changed(self, event: Input.Changed) -> None:
-        value = event.value
+    def on_text_area_changed(self, event) -> None:
+        self.show_hints(event.text_area.text)
+
+    def show_hints(self, value: str) -> None:
         if value.startswith("/") and not self._is_running:
             matches = {k: v for k, v in self.COMMAND_HINTS.items() if k.startswith(value.split()[0])}
             if matches:
                 self._show_status(Text("   ").join(
                     Text.assemble((k, "cyan"), f" {v}") for k, v in list(matches.items())[:4]))
-            else:
-                self.update_status()
-        else:
-            self.update_status()
+                return
+        self.update_status()
+
+    async def _choose_model(self):
+        # The list may contact a local server; that must not freeze the interface.
+        models = await asyncio.to_thread(self.controller.get_available_models)
+        if isinstance(self.screen, ModalScreen):
+            return
+
+        def select_callback(choice_id):
+            if choice_id and ":" in str(choice_id):
+                provider, model_name = str(choice_id).split(":", 1)
+                self.handle_provider_switch(provider.lower(), model_name)
+        self.push_screen(ModelSelectScreen(self.get_model_options(models)), select_callback)
 
     def _open_setup_wizard(self):
         from ui.screens import SetupWizardScreen
@@ -398,68 +503,45 @@ class TukiApp(App):
         self.push_screen(SetupWizardScreen(self.controller.config), wizard_callback)
 
     def handle_provider_switch(self, provider: str, model_name: str = None) -> None:
-        # Verificar si necesita API Key
-        needs_key = provider in ["gemini", "anthropic", "openrouter"]
-        current_key = ""
-        if provider == "gemini": current_key = self.controller.config.gemini.api_key
-        elif provider == "anthropic": current_key = self.controller.config.anthropic.api_key
-        elif provider == "openrouter": current_key = self.controller.config.openrouter.api_key
-        
-        if needs_key and not current_key:
-            def api_callback(key):
-                if key:
-                    if provider == "gemini": self.controller.config.gemini.api_key = key
-                    elif provider == "anthropic": self.controller.config.anthropic.api_key = key
-                    elif provider == "openrouter": self.controller.config.openrouter.api_key = key
-                    
-                    try:
-                        self.controller.switch_model(provider, model_name)
-                        self.add_message("system", f"Provider changed to {provider.upper()} and API Key saved.")
-                    except Exception as e:
-                        self.add_message("error", str(e))
-                else:
-                    self.add_message("error", f"API Key required for {provider.upper()}")
-            
-            self.push_screen(ApiKeyScreen(provider.upper()), api_callback)
-        else:
+        section = getattr(self.controller.config, provider, None)  # Ollama needs no key.
+
+        def switch(key: str = None):
+            previous = section.api_key if section else ""
             try:
+                if key:
+                    section.api_key = key
                 self.controller.switch_model(provider, model_name)
-                self.add_message("system", f"Provider changed to {provider.upper()}")
-            except Exception as e:
-                self.add_message("error", str(e))
+            except Exception as error:
+                if section:
+                    section.api_key = previous
+                self.add_message("error", str(error))
+                return
+            self.add_message("system", Text(f"Now using {self.controller.config.model.name} ({provider.upper()})."
+                                            + (" The API key was saved." if key else "")))
 
-    def get_model_options(self) -> list:
+        if section is None or section.api_key:
+            switch()
+            return
+
+        def api_callback(key):
+            if key and key.strip():
+                switch(key.strip())
+            else:
+                self.add_message("error", f"API Key required for {provider.upper()}")
+        self.push_screen(ApiKeyScreen(provider.upper()), api_callback)
+
+    def get_model_options(self, models: dict) -> list:
+        config = self.controller.config.model
         options = []
-        curr_provider = self.controller.config.model.provider.lower()
-        curr_model = self.controller.config.model.name
-        
-        def fmt_option(p, m):
-            is_active = (p == curr_provider and m == curr_model)
-            text = Text(f"  {m}")
-            if is_active: text.append(" (active)", style="bold")
-            return Option(text, id=f"{p}:{m}")
-
-        models = self.controller.get_available_models()
-
-        options.append(Option("[b][cyan]Ollama (Local)[/cyan][/b]", id="header:ollama", disabled=True))
-        if models["ollama"]:
-            for m in models["ollama"]:
-                options.append(fmt_option("ollama", m))
-        else:
-            options.append(Option("  (Error connecting to Ollama or no models)", disabled=True))
-
-        options.append(Option("[b][cyan]Google (Gemini)[/cyan][/b]", id="header:gemini", disabled=True))
-        for m in models["gemini"]:
-            options.append(fmt_option("gemini", m))
-
-        options.append(Option("[b][cyan]Anthropic (Claude)[/cyan][/b]", id="header:anthropic", disabled=True))
-        for m in models["anthropic"]:
-            options.append(fmt_option("anthropic", m))
-
-        options.append(Option("[b][cyan]OpenRouter (Cloud)[/cyan][/b]", id="header:openrouter", disabled=True))
-        for m in models["openrouter"]:
-            options.append(fmt_option("openrouter", m))
-        
+        for provider, title in (("ollama", "Ollama (Local)"), ("gemini", "Google (Gemini)"),
+                                ("anthropic", "Anthropic (Claude)"), ("openrouter", "OpenRouter (Cloud)")):
+            options.append(Option(Text(title, style="bold cyan"), id=f"header:{provider}", disabled=True))
+            for model in dict.fromkeys(models[provider]):  # A repeated name would be an error.
+                active = " (active)" if (provider, model) == (config.provider.lower(), config.name) else ""
+                options.append(Option(safe_text(f"  {model}{active}"), id=f"{provider}:{model}"))
+            if not models[provider]:
+                options.append(Option("  (Ollama is not running or has no models)" if provider == "ollama"
+                                      else "  (None yet. Use /setup)", disabled=True))
         return options
 
     def show_history(self) -> None:
@@ -477,25 +559,34 @@ class TukiApp(App):
         table.add_column("Model", style="blue")
         
         for r in rows:
-            table.add_row(*(Text(str(value)) for value in r[:4]))
+            table.add_row(*(safe_text(str(value)) for value in r[:4]))
             
-        self.add_message("assistant", table)
+        self.add_message("system", table)
+        self.add_message("system", "To continue one, exit and run: tuki chat <ID>")
 
-    def action_copy_code(self) -> None:
-        if hasattr(self, "_last_assistant_response") and self._last_assistant_response:
-            import re
-            code_blocks = re.findall(r"```[\s\S]*?\n([\s\S]*?)```", self._last_assistant_response)
-            if code_blocks:
-                import pyperclip
-                try:
-                    pyperclip.copy(code_blocks[-1])
-                    self.add_message("system", "Last code block copied to clipboard.")
-                except Exception:
-                    self.add_message("error", "Could not copy to clipboard. Ensure pyperclip is installed.")
-            else:
-                self.add_message("system", "No code blocks found in last response.")
+    def _copy(self, which: str) -> None:
+        reply = self._last_assistant_response
+        blocks = re.findall(r"^[ \t]*```[^\n]*\n([\s\S]*?)^[ \t]*```", reply, re.MULTILINE)
+        if not reply:
+            self.add_message("system", "There is no reply to copy yet.")
+        elif which == "all" or (not blocks and not which):
+            self._to_clipboard(reply, "The whole reply")
+        elif not which:
+            self._to_clipboard(blocks[-1], f"Code block {len(blocks)} of {len(blocks)}")
+        elif which.isdigit() and 1 <= int(which) <= len(blocks):
+            self._to_clipboard(blocks[int(which) - 1], f"Code block {which} of {len(blocks)}")
         else:
-            self.add_message("system", "No assistant response to copy from.")
+            self.add_message("error", f"The last reply has {len(blocks)} code blocks. Use /copy <number> or /copy all.")
+
+    def _to_clipboard(self, text: str, name: str) -> None:
+        try:
+            import pyperclip
+            pyperclip.copy(text)
+            self.add_message("system", f"{name} was copied to the clipboard.")
+        except Exception:
+            # Over SSH or without a clipboard program, the terminal itself may accept it.
+            self.copy_to_clipboard(text)
+            self.add_message("system", f"{name} was sent to the terminal's clipboard. Not every terminal supports this.")
 
     def add_message(self, role: str, text):
         """Add a message to the chat.
@@ -504,66 +595,62 @@ class TukiApp(App):
         TukiCode and may use markup. Pass a Text to show anything else as system.
         """
         try:
-            log = self.query_one("#chat-log")
+            log = self.query_one("#chat-log", ChatLog)
         except NoMatches:
             return  # Events can still arrive while the interface closes.
-        
-        if isinstance(text, str):
-            if role in ["assistant", "user"] and ("#" in text or "**" in text or "```" in text):
-                renderable = Markdown(text)
-            else:
-                renderable = Text.from_ansi(text)
-        else:
-            renderable = text
 
-        if role == "user":
-            log.write(f"\n[bold blue]You:[/bold blue]")
-            log.write(renderable)
-        elif role == "assistant":
-            log.write(f"\n[bold cyan]TukiCode:[/bold cyan]")
-            log.write(renderable)
-            if isinstance(text, str): self._last_assistant_response = text
-        elif role == "tool_result":
-            log.write(f"\n[bold green]Tool Result:[/bold green]")
-            log.write(renderable)
+        titles = {"user": ("You:", "bold #7aa2f7"), "assistant": ("TukiCode:", "bold cyan"),
+                  "tool_result": ("Tool Result:", "bold green")}
+        if role in titles:
+            log.add(Text.assemble("\n", titles[role]), important=role == "user")
+            if role == "assistant" and isinstance(text, str):
+                self._last_assistant_response = text
+                text = render_reply(text)
+            elif isinstance(text, (str, Text)):
+                text = safe_text(text, ansi=role == "tool_result")
+            log.add(text)
         elif role == "error":
-            log.write(Text.assemble("\n", ("Error:", "bold red"), " ", renderable))
+            log.add(Text.assemble("\n", ("Error:", "bold red"), " ", safe_text(text, ansi=True)))
         elif role == "system" and isinstance(text, Text):
-            log.write(Text.assemble("\n ", text, style="dim italic"))
-        elif role == "system" and not isinstance(text, str):
-            log.write(renderable)  # Diffs and other Rich objects.
+            log.add(Text.assemble("\n ", safe_text(text), style=NOTICE))
+        elif role == "system" and isinstance(text, str):
+            log.add(Text.assemble("\n ", Text.from_markup(text), style=NOTICE))
         elif role == "system":
-            log.write(f"\n[dim italic] {text} [/dim italic]")
-        
+            log.add(text)  # Diffs and other Rich objects.
         self.update_status()
 
     def refresh_files(self) -> None:
         """Show files created or removed by the agent, keeping open folders open."""
         self.query_one("#file-explorer", DirectoryTree).reload()
 
-    def set_thinking(self, text: str, visible: bool):
-        panel = self.query_one("#thinking-panel")
-        if visible:
-            panel.update(Text.assemble(("Thinking:", "bold yellow"), f"\n{text}"))
-            panel.add_class("visible")
-        else:
-            panel.remove_class("visible")
+    @staticmethod
+    def _show_live(area: VerticalScroll, panel: Static, content: Text) -> None:
+        """Update a live panel, following its end unless the user scrolled up."""
+        follow = not area.has_class("visible") or area.is_vertical_scroll_end
+        panel.update(content)
+        area.add_class("visible")
+        if follow:
+            area.scroll_end(animate=False)
 
-    def update_active_response(self, text: str, role: str = "assistant"):
-        panel = self.query_one("#active-response")
-        if text:
-            panel.update(Text.assemble("\n", ("TukiCode:", "bold cyan"), f"\n{text}"))
-            panel.add_class("visible")
-            log = self.query_one("#chat-log")
-            log.scroll_end()
-            panel.scroll_visible()
+    def set_thinking(self, text: str, visible: bool):
+        area = self.query_one("#thinking-area", VerticalScroll)
+        if visible:
+            self._show_live(area, self.query_one("#thinking-panel", Static),
+                            Text.assemble(("Thinking:", "bold yellow"), "\n", safe_text(text)))
         else:
-            panel.remove_class("visible")
+            area.remove_class("visible")
+
+    def update_active_response(self, text: str):
+        area = self.query_one("#active-area", VerticalScroll)
+        if text:
+            self._show_live(area, self.query_one("#active-response", Static),
+                            Text.assemble(("TukiCode:", "bold cyan"), "\n", safe_text(text)))
+        else:
+            area.remove_class("visible")
 
     def finish_streaming(self, role: str, final_text: str):
-        panel = self.query_one("#active-response")
-        panel.remove_class("visible")
-        panel.update("")
+        self.query_one("#active-area").remove_class("visible")
+        self.query_one("#active-response", Static).update("")
         if final_text:
             self.add_message(role, final_text)
 
@@ -571,50 +658,75 @@ class TukiApp(App):
         tab_id = event.tab.id
         mode_map = {"tab-chat": "chat", "tab-plan": "plan", "tab-build": "build"}
         mode = mode_map.get(tab_id, "chat")
+        if mode == self.controller.mode:
+            return
         self.controller.set_mode(mode)
         self.add_message("system", f"Switched to [bold]{mode.upper()}[/bold] mode.")
         self.update_status()
 
     def _set_input_locked(self, locked: bool):
         try:
-            input_bar = self.query_one("#input-bar")
-            if locked:
-                input_bar.placeholder = "⏳ Tuki is working... (Ctrl+S to stop)"
-                input_bar.styles.border = ("solid", "#555")
-                input_bar.styles.color = "#666"
-            else:
-                input_bar.placeholder = "Ask anything..."
-                input_bar.styles.border = ("solid", "#444")
-                input_bar.styles.color = "#ffffff"
-        except Exception:
-            pass
+            prompt = self.query_one("#input-bar", Prompt)
+        except NoMatches:
+            return
+        prompt.set_class(locked, "locked")
+        if not self._confirm_future:
+            prompt.placeholder = "⏳ Tuki is working... (Ctrl+S to stop)" if locked else ASK
+
+    # ── Keys ────────────────────────────────────────────────────────────────
 
     def action_focus_input(self) -> None:
-        self.query_one("#input-bar").focus()
+        prompt = self.query_one("#input-bar", Prompt)
+        prompt.focus()
+        if not prompt.value and not self._confirm_future:
+            prompt.value = "/"  # The key that was pressed.
+
+    def action_interrupt(self) -> None:
+        """Ctrl+C: copy a selection, close a dialog, stop the agent, or exit on the second press."""
+        selected = getattr(self.focused, "selected_text", "") or self.screen.get_selected_text()
+        if selected:
+            self._to_clipboard(selected, "The selection")
+            return
+        if isinstance(self.screen, ModalScreen):
+            self.screen.dismiss(None)
+            return
+        now = time.monotonic()
+        if now - self._exit_requested_at < 3:
+            self.action_quit_app()
+            return
+        self._exit_requested_at = now
+        if self._is_running:
+            self.action_stop_agent()
+        self.add_message("system", "Press Ctrl+C again to exit.")
+
+    def action_quit_app(self) -> None:
+        if self._is_running:
+            self.controller.stop_agent()
+        self.exit()  # tuki.py saves the conversation.
 
     def action_recall_message(self) -> None:
-        input_bar = self.query_one("#input-bar", Input)
+        input_bar = self.query_one("#input-bar", Prompt)
         if self.focused is not input_bar or self._confirm_future or self._last_user_message is None:
             return
         input_bar.value = self._last_user_message
-        input_bar.cursor_position = len(input_bar.value)
 
     def action_clear_chat(self) -> None:
-        self.query_one("#chat-log").clear()
-        self.add_message("system", "Chat history cleared.")
+        log = self.query_one("#chat-log", ChatLog)
+        log.erase()
+        self.add_message("system", "The screen was cleared. The model still remembers the conversation; "
+                                   "use /new to start another.")
+        if self._pending_question:  # Never approve something that is no longer visible.
+            log.add(self._pending_question, important=True)
 
     def action_stop_agent(self) -> None:
         if self._is_running:
             self.controller.stop_agent()
             if self._confirm_future and not self._confirm_future.done():
                 self._confirm_future.set_result(False)
-            self.add_message("system", "[bold red]Emergency Stop Triggered.[/bold red]")
+            self.add_message("system", "[bold #ff6b6b]Stopping...[/bold #ff6b6b]")
         else:
             self.add_message("system", "Agent is not running.")
 
     def action_toggle_console(self) -> None:
-        console = self.query_one("#console-area")
-        if console.has_class("hidden"):
-            console.remove_class("hidden")
-        else:
-            console.add_class("hidden")
+        self._console_choice = self.query_one("#console-area").has_class("hidden")
+        self._arrange(self.size.width, self.size.height)

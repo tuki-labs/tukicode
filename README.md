@@ -153,19 +153,32 @@ The agent receives your message and enters the ReAct loop directly. It thinks, c
 | `/model` | Switch AI model |
 | `/autonomy [low\|medium\|high]` | Control how often the agent asks for confirmation |
 | `/risk [low\|medium\|high]` | Set the highest tool risk allowed (default `high`; writing files and running commands need `high`) |
-| `/copy [n]` | Copy code block `n` from the last response |
+| `/copy [n\|all]` | Copy the last code block, block `n`, or the whole reply |
 | `/history` | Show recent sessions |
-| `/clear` | Clear the chat log |
+| `/new` | Save this conversation and start another |
+| `/clear` | Clear the screen; the conversation continues |
 | `/exit` | Exit and save the session |
 
 ### Keyboard shortcuts
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+S` | Emergency stop: halt the current agent execution |
-| `Ctrl+B` | Toggle the Live Console panel |
-| `Ctrl+L` | Clear chat log |
-| `Ctrl+↑` | Restore the last submitted message for editing, without sending it |
+| `Enter` / `Ctrl+J` | Send the message / start a new line. Pasted text keeps all its lines |
+| `PageUp` / `PageDown` | Scroll the chat while you write |
+| `Tab` / `Shift+Tab` | Move between panels; the active one has a blue border |
+| `/` | Return to the message box from another panel |
+| `Ctrl+S` | Stop the model request or command in progress |
+| `Ctrl+C` | Copy the selected text, close a dialog or stop the agent. Press it twice to exit |
+| `Ctrl+B` | Show or hide the Live Console |
+| `Ctrl+L` | Clear the screen |
+| `Ctrl+↑` | Restore the last message for editing, without sending it |
+
+### Accessibility
+
+- Everything works without a mouse. Side panels give way to the chat in small windows, from 80×24 up.
+- Questions accept `y`, `yes`, `s`, `si`, `sí`, `n` and `no`. Any other text asks again instead of deciding for you.
+- Set `animations = false` under `[agent]` in `tukicode.toml`, or the environment variable `TEXTUAL_ANIMATIONS=none`, to keep the mascot still.
+- Control characters in replies, files and commands are made visible, so a command cannot hide part of itself.
 
 ---
 

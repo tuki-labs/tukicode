@@ -121,7 +121,7 @@ El agente recibe tu mensaje y entra directamente al loop ReAct. Piensa, llama he
 
 ### Build Mode
 
-1. Si existe un plan pendiente en `planner_state.json`, la ejecucion se reanuda desde el ultimo paso pendiente.
+1. Si este proyecto tiene un plan sin terminar, TukiCode lo muestra y pregunta si quieres reanudarlo. Los planes se guardan en la carpeta de datos de TukiCode, nunca dentro del proyecto.
 2. Si no hay plan previo, `Planner.generate_plan()` se invoca automaticamente. El plan generado se **muestra** en el chat antes de comenzar.
 3. `Executor.execute_plan()` arranca inmediatamente, **sin pedir confirmacion**.
 
@@ -138,19 +138,32 @@ El agente recibe tu mensaje y entra directamente al loop ReAct. Piensa, llama he
 | `/model` | Cambia el modelo de IA |
 | `/autonomy [low\|medium\|high]` | Controla la frecuencia con la que el agente pide confirmacion |
 | `/risk [low\|medium\|high]` | Fija el riesgo maximo permitido (por defecto `high`; escribir archivos y ejecutar comandos requiere `high`) |
-| `/copy [n]` | Copia el bloque de codigo `n` de la ultima respuesta |
+| `/copy [n\|all]` | Copia el último bloque de código, el bloque `n` o la respuesta entera |
 | `/history` | Muestra las sesiones recientes |
-| `/clear` | Limpia el registro del chat |
-| `/exit` | Sale y guarda la sesion |
+| `/new` | Guarda esta conversación y empieza otra |
+| `/clear` | Limpia la pantalla; la conversación continúa |
+| `/exit` | Sale y guarda la sesión |
 
 ### Atajos de teclado
 
-| Atajo | Accion |
+| Atajo | Acción |
 |---|---|
-| `Ctrl+S` | Parada de emergencia: detiene la ejecucion actual del agente |
-| `Ctrl+B` | Alterna el panel de Consola en Vivo |
-| `Ctrl+L` | Limpia el registro del chat |
-| `Ctrl+↑` | Recupera el último mensaje enviado para editarlo, sin enviarlo |
+| `Enter` / `Ctrl+J` | Envía el mensaje / empieza otra línea. El texto pegado conserva todas sus líneas |
+| `RePág` / `AvPág` | Desplaza el chat mientras escribes |
+| `Tab` / `Mayús+Tab` | Cambia de panel; el activo tiene el borde azul |
+| `/` | Vuelve al cuadro de mensaje desde otro panel |
+| `Ctrl+S` | Detiene la petición al modelo o el comando en curso |
+| `Ctrl+C` | Copia el texto seleccionado, cierra un diálogo o detiene al agente. Dos veces seguidas, sale |
+| `Ctrl+B` | Muestra u oculta la Consola en Vivo |
+| `Ctrl+L` | Limpia la pantalla |
+| `Ctrl+↑` | Recupera el último mensaje para editarlo, sin enviarlo |
+
+### Accesibilidad
+
+- Todo funciona sin ratón. En ventanas pequeñas, desde 80×24, los paneles laterales ceden su sitio al chat.
+- Las preguntas aceptan `y`, `yes`, `s`, `si`, `sí`, `n` y `no`. Con cualquier otro texto se vuelve a preguntar, en vez de decidir por ti.
+- Pon `animations = false` en `[agent]` dentro de `tukicode.toml`, o la variable de entorno `TEXTUAL_ANIMATIONS=none`, para que la mascota no se mueva.
+- Los caracteres de control de respuestas, archivos y comandos se hacen visibles, para que un comando no pueda ocultar una parte de sí mismo.
 
 ---
 

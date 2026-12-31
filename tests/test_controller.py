@@ -88,9 +88,9 @@ async def test_risk_command_changes_and_saves_limit():
     settings = Config()
     settings.save = MagicMock()
     app = SimpleNamespace(controller=SimpleNamespace(config=settings), add_message=MagicMock())
-    await TukiApp.handle_command(app, "/risk medium")
+    await TukiApp._run_command(app, "/risk medium")
     assert settings.agent.risk_level == "medium"
-    await TukiApp.handle_command(app, "/risk extreme")
+    await TukiApp._run_command(app, "/risk extreme")
     assert settings.agent.risk_level == "medium"
     settings.save.assert_called_once()
 

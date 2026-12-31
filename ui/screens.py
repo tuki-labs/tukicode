@@ -1,6 +1,8 @@
+from rich.text import Text
 from textual.screen import ModalScreen
 from textual.widgets import OptionList, Input, Label, Button, Select, RadioSet, RadioButton, Link
 from textual.containers import Vertical, Horizontal, ScrollableContainer
+from textual.widgets.option_list import Option
 
 from config import SUGGESTED_MODELS
 
@@ -15,8 +17,10 @@ class ModelSelectScreen(ModalScreen):
     """Pantalla para seleccionar el modelo de una lista de proveedores."""
     CSS = MODAL_CSS + """
     #modal-container {
-        width: 60;
-        height: 30;
+        width: 90%;
+        max-width: 70;
+        height: 90%;
+        max-height: 30;
         border: thick $primary;
         background: $surface;
         padding: 1;
@@ -38,7 +42,7 @@ class ModelSelectScreen(ModalScreen):
     }
     #footer {
         text-align: center;
-        color: $text-disabled;
+        color: $text;
         margin-top: 1;
     }
     """
@@ -58,6 +62,7 @@ class ModelSelectScreen(ModalScreen):
 
     def on_key(self, event):
         if event.key == "escape":
+            event.stop()
             self.dismiss(None)
 
 
@@ -65,7 +70,9 @@ class ApiKeyScreen(ModalScreen):
     """Pantalla para pedir la API Key de un proveedor."""
     CSS = MODAL_CSS + """
     #api-container {
-        width: 64;
+        width: 90%;
+        max-width: 64;
+        max-height: 100%;
         height: auto;
         border: thick $accent;
         background: $surface;
@@ -78,7 +85,7 @@ class ApiKeyScreen(ModalScreen):
         color: $accent;
     }
     #api-hint {
-        color: $text-disabled;
+        color: $text;
         margin-bottom: 1;
         text-align: center;
     }
@@ -128,7 +135,36 @@ class ApiKeyScreen(ModalScreen):
 
     def on_key(self, event):
         if event.key == "escape":
+            event.stop()
             self.dismiss(None)
+
+
+class ProviderList(RadioSet):
+    """Arrow keys move, Space marks, and Enter marks and continues."""
+
+    _continue = False
+
+    def on_mount(self):
+        # Start on the current provider instead of the first one.
+        self.call_after_refresh(self._mark_current)
+
+    def _mark_current(self):
+        self._selected = max(self.pressed_index, 0)
+
+    async def _on_key(self, event):
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            if self._selected == self.pressed_index:
+                self.screen._advance()
+            else:
+                self._continue = True  # The new choice arrives as a message.
+                self.action_toggle_button()
+
+    def on_radio_set_changed(self, event):
+        if self._continue:
+            self._continue = False
+            self.screen._advance()
 
 
 class SetupWizardScreen(ModalScreen):
@@ -141,22 +177,24 @@ class SetupWizardScreen(ModalScreen):
     """
     CSS = MODAL_CSS + """
     #wizard-container {
-        width: 70;
-        height: 32;
+        width: 95%;
+        max-width: 76;
+        height: 100%;
+        max-height: 34;
         border: thick $primary;
         background: $surface;
-        padding: 1 2;
+        padding: 0 2;
     }
     #wizard-title {
         text-align: center;
         text-style: bold;
         color: $accent;
-        margin-bottom: 1;
+        width: 100%;
     }
     #step-indicator {
         text-align: center;
-        color: $text-disabled;
-        margin-bottom: 1;
+        width: 100%;
+        color: $text;
     }
     #step-content {
         height: 1fr;
@@ -178,7 +216,6 @@ class SetupWizardScreen(ModalScreen):
     #wizard-buttons {
         align: right middle;
         height: auto;
-        margin-top: 1;
     }
     #wizard-buttons Button {
         margin: 0 0 0 1;
@@ -206,13 +243,23 @@ class SetupWizardScreen(ModalScreen):
         self.config = config
         self.step = 1
         self.chosen_provider = config.model.provider
-        self.chosen_key = ""
+        self.typed_keys = {}  # One per provider, so going back never offers a key to another one.
         self.chosen_model = config.model.name
         self.coding_catalog = None
         self.rejected_models = set()
         self.validation_message = ""
         self._validating = False
         self._render_generation = 0
+
+    @property
+    def chosen_key(self) -> str:
+        if self.chosen_provider not in self.NEEDS_KEY:
+            return ""
+        return self.typed_keys.get(self.chosen_provider, getattr(self.config, self.chosen_provider).api_key)
+
+    @property
+    def visible_steps(self) -> list:
+        return [1, 2, 3, 4] if self.chosen_provider in self.NEEDS_KEY else [1, 3, 4]
 
     # ──────────────────────────────────────────
     # Compose
@@ -248,7 +295,7 @@ class SetupWizardScreen(ModalScreen):
         # Collect value for current step
         if self.step == 1:
             try:
-                radio_set = self.query_one(RadioSet)
+                radio_set = self.query_one(ProviderList)
                 idx = radio_set.pressed_index
                 if self.PROVIDERS[idx] != self.chosen_provider:
                     self.chosen_model = ""
@@ -262,7 +309,7 @@ class SetupWizardScreen(ModalScreen):
                 self.step = 3
         elif self.step == 2:
             try:
-                self.chosen_key = self.query_one("#key-input").value.strip()
+                self.typed_keys[self.chosen_provider] = self.query_one("#key-input").value.strip()
             except Exception:
                 pass
             if not self.chosen_key or any(c.isspace() or c == "\\" for c in self.chosen_key):
@@ -288,7 +335,9 @@ class SetupWizardScreen(ModalScreen):
                     self.notify("This model failed its access check. Choose another model.", severity="warning")
                     return
                 self._validating = True
-                self.query_one("#next-btn", Button).disabled = True
+                button = self.query_one("#next-btn", Button)
+                button.disabled, button.label = True, "Checking..."
+                self.query_one("#step-indicator").update("Checking your key and the model. This can take a minute...")
                 self.run_worker(self._validate_openrouter_selection(self._render_generation),
                                 group="setup-validation", exclusive=True)
                 return
@@ -299,10 +348,15 @@ class SetupWizardScreen(ModalScreen):
             return
         self._render_step()
 
+    def on_input_submitted(self, event: Input.Submitted):
+        self._advance()
+
     def _go_back(self):
         if self.step == 1:
             self.dismiss(None)
-        elif self.step == 2:
+            return
+        if self.step == 2:
+            self.typed_keys[self.chosen_provider] = self.query_one("#key-input").value.strip()
             self.step = 1
         elif self.step == 3:
             self.step = 2 if self.chosen_provider in self.NEEDS_KEY else 1
@@ -320,8 +374,9 @@ class SetupWizardScreen(ModalScreen):
                         group="setup-render", exclusive=True)
 
     async def _render_step_content(self, generation):
-        total = 4 if self.chosen_provider in self.NEEDS_KEY else 3
-        self.query_one("#step-indicator").update(f"Step {self.step} of {total}")
+        steps = self.visible_steps
+        position = (f"Step {steps.index(self.step) + 1} of {len(steps)}" if self.step > 1 else "Step 1")
+        self.query_one("#step-indicator").update(f"{position}  ·  Enter continues  ·  Esc cancels")
         container = self.query_one("#step-content")
         await container.remove_children()
         if not self.is_mounted or generation != self._render_generation:
@@ -334,7 +389,6 @@ class SetupWizardScreen(ModalScreen):
         next_btn.label = "Finish ✔" if self.step == 4 else "Next  ▶"
         if self.validation_message:
             from textual.widgets import Static
-            from rich.text import Text
             container.mount(Static(Text(self.validation_message, style="yellow")))
 
         if self.step == 1:
@@ -345,6 +399,9 @@ class SetupWizardScreen(ModalScreen):
             self._render_step3(container)
         elif self.step == 4:
             self._render_step4(container)
+        # Start on the field to fill in, so the wizard works without a mouse.
+        field = {1: "ProviderList", 2: "#key-input", 3: "#model-input", 4: "#next-btn"}[self.step]
+        self.call_after_refresh(lambda: [widget.focus() for widget in self.query(field)])
 
     def _render_step1(self, container):
         from textual.widgets import Static
@@ -352,31 +409,22 @@ class SetupWizardScreen(ModalScreen):
         buttons = []
         for i, p in enumerate(self.PROVIDERS):
             buttons.append(RadioButton(
-                self.PROVIDER_LABELS[p],
+                self.PROVIDER_LABELS[p] + ("  (current)" if p == self.config.model.provider else ""),
                 value=(p == self.chosen_provider)
             ))
-        container.mount(RadioSet(*buttons))
+        container.mount(ProviderList(*buttons))
 
     def _render_step2(self, container):
         from textual.widgets import Static
         provider_label = self.PROVIDER_LABELS.get(self.chosen_provider, self.chosen_provider)
         container.mount(Static(f"[bold]API Key for {provider_label}[/bold]\n"))
-        container.mount(Static("[dim]Your key will be stored locally in tukicode.toml[/dim]"))
+        container.mount(Static("Your key will be stored locally in tukicode.toml"))
         if self.chosen_provider == "openrouter":
             from agent.model_catalog import KEYS_URL
             container.mount(Link("Create your OpenRouter API key", url=KEYS_URL))
 
-        # Pre-fill with existing key if present
-        existing = ""
-        if self.chosen_provider == "openrouter":
-            existing = self.config.openrouter.api_key
-        elif self.chosen_provider == "gemini":
-            existing = self.config.gemini.api_key
-        elif self.chosen_provider == "anthropic":
-            existing = self.config.anthropic.api_key
-
         container.mount(
-            Input(value=existing, placeholder="sk-...", password=True, id="key-input")
+            Input(value=self.chosen_key, placeholder="sk-...", password=True, id="key-input")
         )
 
     def _render_step3(self, container):
@@ -384,10 +432,10 @@ class SetupWizardScreen(ModalScreen):
         container.mount(Static(f"[bold]Choose or type a model for {self.chosen_provider.upper()}:[/bold]\n"))
         defaults = self.DEFAULT_MODELS.get(self.chosen_provider, [])
         if defaults:
-            container.mount(Static("[dim]Suggested models (or type your own below):[/dim]"))
-            for m in defaults:
-                container.mount(Static(f"  • {m}"))
-        container.mount(Static(""))
+            container.mount(Static("Suggested models (choose one, or type your own below):"))
+            container.mount(OptionList(*(Option(Text(m), id=m) for m in defaults), id="suggested-models"))
+            if self.config.model.provider != self.chosen_provider and not self.chosen_model:
+                self.chosen_model = defaults[0]
         container.mount(
             Input(value=self.chosen_model, placeholder="model-name", id="model-input")
         )
@@ -398,9 +446,7 @@ class SetupWizardScreen(ModalScreen):
 
     async def _load_coding_models(self, container):
         import asyncio
-        from rich.text import Text
         from textual.widgets import Static
-        from textual.widgets.option_list import Option
         from config import get_app_dir
         from agent.model_catalog import fetch_coding_catalog, CodingCatalog, MODELS_PAGE
         try:
@@ -448,19 +494,20 @@ class SetupWizardScreen(ModalScreen):
         self._render_step()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected):
-        if event.option_list.id == "coding-model-options":
-            self.query_one("#model-input", Input).value = event.option.id
+        if event.option_list.id in ("coding-model-options", "suggested-models"):
+            field = self.query_one("#model-input", Input)
+            field.value = event.option.id
+            field.focus()
 
     def _render_step4(self, container):
         from textual.widgets import Static
-        key_display = "****" + self.chosen_key[-4:] if self.chosen_key and len(self.chosen_key) > 4 else ("(none)" if not self.chosen_key else self.chosen_key)
-        summary = (
-            f"[bold green]✅ Ready to save:[/bold green]\n\n"
-            f"  Provider : [cyan]{self.chosen_provider.upper()}[/cyan]\n"
-            f"  Model    : [cyan]{self.chosen_model}[/cyan]\n"
-        )
+        key = self.chosen_key
+        summary = Text.assemble(("✅ Ready to save:", "bold green"), "\n\n  Provider : ", (self.chosen_provider.upper(), "cyan"),
+                                "\n  Model    : ", (self.chosen_model, "cyan"))
         if self.chosen_provider in self.NEEDS_KEY:
-            summary += f"  API Key  : [dim]{key_display}[/dim]\n"
+            summary.append(f"\n  API Key  : {'****' + key[-4:] if len(key) > 8 else '****'}")
+        if self.chosen_provider in ("gemini", "anthropic"):
+            summary.append("\n\nThe key and the model are checked when you send the first message.", "yellow")
         container.mount(Static(summary, id="summary-box"))
 
     # ──────────────────────────────────────────
@@ -476,4 +523,5 @@ class SetupWizardScreen(ModalScreen):
 
     def on_key(self, event):
         if event.key == "escape":
+            event.stop()
             self.dismiss(None)
