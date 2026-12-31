@@ -1,6 +1,6 @@
 [package]
 name = "tuki_native"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [lib]
@@ -9,12 +9,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
-walkdir = "2"
 ignore = "0.4"
 regex = "1"
 rayon = "1"
-anyhow = "1"
-similar = "2"
 
 [profile.release]
 codegen-units = 1
