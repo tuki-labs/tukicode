@@ -301,3 +301,23 @@ def test_markdown_keeps_tags_lines_and_addresses():
     text = out.file.getvalue()
     assert "<Button> and List<String>" in text and "https://a.b" in text and "\x1b" not in text
     assert any(line.strip().startswith("second line") for line in text.splitlines())
+
+
+async def test_fast_streamed_text_is_followed_until_the_user_scrolls_up(ui):
+    app, _ = ui
+    async with app.run_test(size=(100, 30)) as pilot:
+        area = app.query_one("#active-area")
+        for count in (5, 40, 80, 120):
+            app.update_active_response("\n".join(f"row {i}" for i in range(count)))
+            await pilot.pause(0)  # The next piece arrives while the panel is still adapting.
+        assert await wait_until(pilot, lambda: "row 119" in visible(app)), area.scroll_y
+        area.focus()
+        await pilot.press("pageup")
+        assert await wait_until(pilot, lambda: "row 119" not in visible(app) and area.scroll_y == area.scroll_target_y)
+        position = area.scroll_y
+        app.update_active_response("\n".join(f"row {i}" for i in range(200)))
+        await pilot.pause(0.2)
+        assert area.scroll_y == position
+        app.finish_streaming("assistant", "")
+        app.update_active_response("\n".join(f"next {i}" for i in range(90)))
+        assert await wait_until(pilot, lambda: "next 89" in visible(app))  # A new reply is followed again.

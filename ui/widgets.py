@@ -1,6 +1,7 @@
 """Widgets of the main screen."""
 from collections import deque
 
+from textual.containers import VerticalScroll
 from textual.message import Message
 from textual.widgets import RichLog, TextArea
 
@@ -55,6 +56,39 @@ class ChatLog(RichLog):
             self.write(entry, scroll_end=False)
         if following:
             self.follow()
+
+
+class LiveArea(VerticalScroll):
+    """Text that grows while it arrives. It follows the end until the user scrolls up.
+
+    The panel gets its new size some time after the text changes, so it scrolls when
+    the size changes. Whether to follow is remembered: the position cannot tell,
+    because the end is out of view for a moment after each piece.
+    """
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.following = True
+
+    def show(self, panel, content) -> None:
+        if not self.has_class("visible"):
+            self.following = True
+            self.add_class("visible")
+        panel.update(content)
+
+    def watch_virtual_size(self) -> None:
+        self._follow()
+
+    def on_resize(self) -> None:
+        self._follow()
+
+    def _follow(self) -> None:
+        if self.following:
+            self.scroll_end(animate=False)
+
+    def watch_scroll_y(self, old: float, new: float) -> None:
+        super().watch_scroll_y(old, new)
+        self.following = self.is_vertical_scroll_end
 
 
 class Prompt(TextArea):
