@@ -19,9 +19,11 @@ def project(tmp_path):
     files = {
         "a.py": "x = 1\n" * 3 + "target = 2\n" + "y = 3\r\n" * 5 + "Target again\nlast",
         "sub/b c+d.txt": "one\ntarget",
-        "sub/latin.txt": "canción target\n".encode("cp1252"),
+        "sub/latin.txt": "canción target 5 € it’s\n".encode("cp1252"),
         "sub/wide.txt": "target ñ\n".encode("utf-16"),
         "sub/mark.txt": "target\n".encode("utf-8-sig"),
+        "sub/old.txt": b"target \x81\x80\n", "sub/broken.txt": b"\xef\xbb\xbftarget \xe9\n",
+        "page.html": "<div>target</div>\n",
         "long.js": "á" * 900 + "target" + "b" * 900,
         "binary.bin": b"target\0", ".env": "target=secret", ".env.example": "target=",
         ".github/ci.yml": "run: target", "node_modules/m/i.js": "target", "server.KEY": "target",
@@ -51,6 +53,7 @@ def blocks(result):
 @pytest.mark.parametrize("query,options", [
     ("target", {}), ("target", {"case_sensitive": True}), ("target", {"context_lines": 0}),
     ("target", {"file_extensions": ["*.TXT", "py"]}), (r"^\w+ = \d$", {}), ("canción", {}), ("absent", {}),
+    ("5 €", {}), ("it’s", {}), (r"\</div\>", {}), (r"\<div", {}),
     (r"target(?= again)", {}), ("last$", {"context_lines": 10}),
 ])
 def test_both_searches_agree(project, monkeypatch, query, options):

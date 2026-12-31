@@ -231,3 +231,18 @@ async def test_loop_waits_longer_than_the_command_limit(loop, monkeypatch):
         call({"command": "a"}), call({"command": "b", "timeout_seconds": 9999}), "Done"])
     await loop.run_turn("go")
     assert [w for w in waits if w != 90.0] == [45.0, 135.0]
+
+
+@pytest.mark.asyncio
+async def test_a_text_call_cut_in_its_opening_is_run(loop):
+    client = SimpleNamespace(supports_tool_calling=False, last_finish_reason=None)
+    loop.llm_client = client
+    loop.config.agent.risk_level = "high"
+    replies = iter([('```json\n{"', "length"), ('tool": "write", "args": {"path": "b"}}\n```', "stop"), ("Done", "stop")])
+
+    async def reply(*_, **__):
+        text, client.last_finish_reason = next(replies)
+        return text
+    loop._chat_and_stream = reply
+    result = await loop.run_turn("write b")
+    assert result == "Done" and [t["tool"] for t in result.tool_results] == ["write"]

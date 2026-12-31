@@ -165,8 +165,21 @@ fn decode(data: Vec<u8>) -> Option<String> {
     }
     Some(match String::from_utf8(data) {
         Ok(text) => text,
-        Err(error) => error.into_bytes().into_iter().map(char::from).collect(),
+        Err(error) => decode_ansi(&error.into_bytes()),
     })
+}
+
+/// Windows-1252 as Python reads it: files with an undefined byte are Latin-1.
+fn decode_ansi(data: &[u8]) -> String {
+    const HIGH: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+    let high: Vec<char> = HIGH.chars().collect();
+    let latin = data.iter().any(|byte| [0x81, 0x8D, 0x8F, 0x90, 0x9D].contains(byte));
+    data.iter()
+        .map(|&byte| match byte {
+            0x80..=0x9F if !latin => high[usize::from(byte) - 0x80],
+            _ => char::from(byte),
+        })
+        .collect()
 }
 
 fn wanted(path: &Path, extensions: &[String]) -> bool {

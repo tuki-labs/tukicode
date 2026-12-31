@@ -76,6 +76,7 @@ def validate_openrouter_setup(api_key, model_name, temperature=0.2):
 
 def configured_copy(settings, provider, model_name, api_key):
     candidate = deepcopy(settings)
+    candidate._temporary.pop(("model", "name"), None)  # Chosen now, so it is saved.
     candidate.model.provider = provider
     candidate.model.name = model_name
     candidate.setup_completed = True

@@ -2,7 +2,7 @@
 
 <div align="center">
   <img src="./media/tukilogo.png" alt="TukiCode Logo" width="100"/>
-  <h3>Stable Release v1.3.6</h3>
+  <h3>Stable Release v1.4.0</h3>
   <p>
     <a href="https://github.com/tuki-labs/tukicode/stargazers">
       <img src="https://img.shields.io/github/stars/tuki-labs/tukicode?style=for-the-badge&logo=github&logoColor=white&color=2997ff&labelColor=0d0d0d" alt="Stars"/>
@@ -21,6 +21,10 @@
 </div>
 
 **TukiCode** is an open-source CLI coding agent built in Python & Rust. It runs locally with Ollama or in the cloud with OpenRouter, Gemini, and Anthropic. It features a fully asynchronous architecture designed for high performance and responsiveness.
+
+![TukiCode shows the exact change to a Python file and asks for permission before writing it](./media/tukicode-shows-changes-before-approval.png)
+
+![TukiCode fixes a bug and runs the tests, with their output in the Live Console](./media/tukicode-fixes-bug-and-runs-tests.png)
 
 ---
 
@@ -99,7 +103,6 @@ tuki chat
 ```bash
 tuki config --setup     # Interactive wizard
 tuki config             # Show current configuration
-tuki config --model     # Change model only
 ```
 
 ### Recommended free models (via OpenRouter)

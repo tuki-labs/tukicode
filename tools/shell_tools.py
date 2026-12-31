@@ -300,32 +300,84 @@ _FORMAT_DISK = re.compile(
     re.IGNORECASE | re.VERBOSE)
 
 _TOKEN = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
+# A shell that receives a script as quoted text. The script starts after the match.
+_SCRIPT = re.compile(r"""(?<![\w.-])(?:
+        (?:cmd|powershell|pwsh|(?:ba|z|da|a)?sh|su)(?:\.exe)?["']?(?:\s+[^\s"';&|]+){0,20}?
+            \s+(?:/\S*[ck]|-[a-z]*c|-command|-argumentlist)
+      | ssh(?:\.exe)?(?:\s+[^\s"';&|]+){1,20}? | (?:powershell|pwsh)(?:\.exe)?["']? | eval | iex | invoke-expression
+    )\s+\\?["']""", re.IGNORECASE | re.VERBOSE)
 _DELETE_COMMANDS = {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri"}
+_SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([\w./~][^`\n]*)`")
 _SYSTEM_FOLDERS = {"/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/sbin", "/system", "/usr", "/users",
                    "/var", "/applications", "/library", "c:/windows", "c:/users", "c:/program files",
                    "c:/program files (x86)", "c:/programdata"}
 
 
 def recursive_delete_targets(command: str) -> list[str]:
-    """Targets of the commands that delete folders with their contents."""
+    """Targets of the commands that delete folders with their contents.
+
+    Quotes, comments and escapes differ between shells, so this prefers to find too much:
+    every line and every part between separators is read as a command.
+    """
+    command = re.sub(r"(?<=\s)\\\r?\n", " ", command).replace("\\;", " ;")
+    command = re.sub(r"(?i)(?<![\w.\\/-])(rmdir|rd|del|erase)(?=/[a-z])", r"\1 ", command)  # rd/s/q
+    command = re.sub(r"(?i)([{(])(?=(?:rm|rmdir|rd|del|erase|remove-item|ri)\s)", r"\1 ", command)  # %{ri x}
+    scripts = [command[match.end():].replace('\\"', '"') for match in _SCRIPT.finditer(command)]
+    texts = []
+    for text in [command] + scripts:
+        # What is inside $(...) or `...` is a command of its own, and one argument of the outer one.
+        for _ in range(10):
+            inner = [match[1] or match[2] or "" for match in _SUBSTITUTION.finditer(text)]
+            if not inner:
+                break
+            texts += inner
+            text = _SUBSTITUTION.sub("(output)", text)
+        texts.append(text)
     targets = []
-    for part in re.split(r"[;&|\n]+", command):
+    for part in (part for text in texts for part in re.split(r"[;&|\n]+", text)):
         tokens = [token.replace('"', "").replace("'", "") for token in _TOKEN.findall(part)]
-        for index, token in enumerate(tokens):
-            name = re.split(r"[\\/]", token.lower())[-1].removesuffix(".exe")
-            if name not in _DELETE_COMMANDS:
-                continue
-            rest = tokens[index + 1:]
+        names = [re.split(r"[\\/]", token.lower().lstrip("({@$`"))[-1].removesuffix(".exe") for token in tokens]
+        for index in [i for i, name in enumerate(names) if name in _DELETE_COMMANDS][:50]:
+            name = names[index]
+            rest = [t for t in map(_without_closing_brackets, _join_groups(tokens[index + 1:])) if t]
             dos = [t for t in rest if re.fullmatch(r"(?:/[a-z](?::\w+)?)+", t, re.IGNORECASE)] \
                 if name in ("rmdir", "rd", "del", "erase") else []
             flags = dos + [t for t in rest if t.startswith("-")]
-            recursive = any(f.lower().startswith("/s") or "/s" in f.lower() for f in dos) or any(
+            if "git" in names[:index] and "--cached" in flags:
+                break  # The files stay where they are.
+            recursive = any("/s" in f.lower() for f in dos) or any(
                 f.lower() in ("--recursive", "-recurse") or (name in ("remove-item", "ri") and f.lower().startswith("-r"))
                 or (name == "rm" and re.fullmatch(r"-\w*r\w*", f, re.IGNORECASE)) for f in flags)
             if recursive:
-                targets += [t for t in rest if t not in flags]
-            break
+                # Without a visible target, for example after a pipe, it still deletes something.
+                targets += [t for t in rest if t not in flags] or ["(unknown)"]
+            if not any(t.startswith(("(", "{")) for t in rest):
+                break
     return targets
+
+
+def _join_groups(tokens: list[str]) -> list[str]:
+    """Make one argument of a PowerShell expression such as (Join-Path $HOME cache)."""
+    joined, position, closed = [], 0, True
+    while position < len(tokens):
+        end, depth = position, 0
+        if closed and re.match(r"[$@]?\(", tokens[position]):
+            for end in range(position, len(tokens)):
+                depth += tokens[end].count("(") - tokens[end].count(")")
+                if depth <= 0:
+                    break
+            else:
+                end, closed = position, False
+        joined.append(" ".join(tokens[position:end + 1]))
+        position = end + 1
+    return joined
+
+
+def _without_closing_brackets(token: str) -> str:
+    """Remove the brackets that close a group opened before this word."""
+    while token and token[-1] in ")}`" and token.count(token[-1]) > token.count({")": "(", "}": "{"}.get(token[-1], "\0")):
+        token = token[:-1]
+    return token
 
 
 def _is_protected(target: str, cwd: str) -> bool:

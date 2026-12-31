@@ -47,7 +47,9 @@ class AnthropicClient:
         # There is no JSON mode here; the prompts already ask for JSON.
         request = self._request(messages)
         try:
-            message = await self._client.messages.create(**request)
+            # The SDK refuses requests without streaming when max_tokens is large.
+            async with self._client.messages.stream(**request) as stream:
+                message = await stream.get_final_message()
             self._finish(message)
         except AnthropicError:
             raise

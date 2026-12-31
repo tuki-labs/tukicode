@@ -102,14 +102,13 @@ def chat(session_id: int = typer.Argument(None, help="ID of a previous session t
         display.show_error(str(e))
         raise typer.Exit(1)
     
-    app_ui = TukiApp(app_controller)
-    
     if session_id:
         db_path = base_dir / "data" / "history.db"
         if not app_controller.agent_loop.load_history(str(db_path), session_id):
             display.show_error(f"Session ID {session_id} not found or could not be loaded.")
             raise typer.Exit(1)
-            
+
+    app_ui = TukiApp(app_controller)
     for notice in config.notices:
         display.print(notice)
     try:
@@ -117,8 +116,11 @@ def chat(session_id: int = typer.Argument(None, help="ID of a previous session t
     finally:
         from tools.shell_tools import stop_all
         stop_all()
-        if app_controller.save_session():
-            print(f"\nConversation saved. Continue it with: tuki chat {app_controller.session_id}")
+        try:
+            if app_controller.save_session():
+                print(f"\nConversation saved. Continue it with: tuki chat {app_controller.session_id}")
+        except Exception as error:
+            print(f"\nThe conversation could not be saved: {error}")
 
 
 @app.command("config", help="Shows or modifies the system configuration. Use --setup to open an interactive wizard.")

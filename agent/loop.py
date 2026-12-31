@@ -12,7 +12,7 @@ from tools.base import RiskLevel, ToolResult
 from tools.file_tools import preview_edit
 from tools.registry import ArgumentError
 from tools.workspace import WorkspaceError, ledger
-from .context import NOTE, estimate_tokens, repair_tool_calls, tool_results_as_user
+from .context import NOTE, encodable, estimate_tokens, repair_tool_calls, tool_results_as_user
 from .parser import FinalResponse, extract_thinking, parse_response, response_message, response_text
 from .progress import ProgressGuard
 from .result import StopRequestedException, StreamInterrupted, TurnResult, run_until
@@ -174,6 +174,9 @@ class AgentLoop:
             self.display.show_thinking(thinking, visible=bool(thinking))
             tool_calls = response_message(response).get("tool_calls") or []
             parsed = parse_response({"message": {"content": text, "tool_calls": tool_calls}}, use_native=self._native)
+            if partial and not self._native and isinstance(parsed, FinalResponse):
+                # The cut may have been inside the opening of a call.
+                parsed = parse_response({"message": {"content": partial + text}}, use_native=False)
 
             if isinstance(parsed, FinalResponse):
                 self.display.show_thinking("", visible=False)
@@ -274,10 +277,11 @@ class AgentLoop:
         if warning:
             content += f"\n{warning}"
         self.context.add_message("tool", content, tool_call_id=call.call_id)
-        tool_results.append({"tool": call.tool_name, "args": call.args, "success": result.success,
-                             # Evidence for the step reviewer; full reads would overflow it.
-                             "output": limit_tool_output("", result, 0),
-                             "error": result.error, "metadata": result.metadata})
+        tool_results.append(encodable({
+            "tool": call.tool_name, "args": call.args, "success": result.success,
+            # Evidence for the step reviewer; full reads would overflow it.
+            "output": limit_tool_output("", result, 0),
+            "error": result.error, "metadata": result.metadata}))
 
     async def _run_call(self, call, guard: ProgressGuard, cut: bool) -> ToolResult | None:
         """Check permissions and run one call. None means that the user refused it."""

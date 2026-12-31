@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.4.0 — 2026-12-31
+
+### Changes in behaviour
+
+- `/clear` only clears the screen. Use `/new` to start another conversation.
+- Unfinished plans are kept in TukiCode's data folder instead of the project.
+- `occurrence` in `patch_file` counts from 1; -1 replaces every match.
+- The npm package was removed. Use the installer, a release binary or the source.
+
+### Agent
+
+- Continue replies cut by the length limit, and never run an incomplete tool call.
+- Keep the conversation usable after a refusal, a stop or an error.
+- Detect repetition by its results. Repeating the tests after an edit is allowed;
+  reading the same unchanged file again and again is not. On stopping, the agent
+  says what is done and what is missing.
+- Count tool calls, tool definitions and the reply against the context window.
+  Shorten old results before summarising, and lose nothing if the summary fails.
+- Use Claude with any `max_tokens`: plans and summaries failed above about 21,000.
+- File names that are not valid UTF-8 no longer make every request fail.
+- Stop during silent requests, planning and commands.
+- Replace default models that providers retired. Add `max_steps`.
+
+### Files and commands
+
+- Add `/undo` for the file changes of the last request, with or without Git.
+- Show the diff before asking for approval, and write exactly what was approved.
+- Write files completely or not at all. Refuse to overwrite changes that the agent
+  has not read. Keep encodings and line endings.
+- Report new syntax errors in Python, JSON and TOML files to the model.
+- Notice deletions inside `powershell -Command`, `bash -c`, `cmd /c` and parentheses.
+- Delete links instead of what they point to. Block commands that delete a drive,
+  the home folder, the project or the folders that contain it.
+- Keep the end of long command output, and end every process a command started.
+
+### Interface
+
+- Adapt to small windows, from 80×24, and work without a mouse.
+- Write messages with several lines, and keep the lines of pasted text.
+- Accept answers in English and Spanish. Unclear answers are asked again.
+- Keep the reading position when new output arrives.
+- `Ctrl+C` copies, stops the agent or, pressed twice, exits.
+- Make control characters visible, so a command cannot hide part of itself.
+- `animations = false` keeps the mascot still.
+
+### Search and installation
+
+- Search in Rust without blocking the interface, in a stable order, including
+  hidden files and other encodings. Files that usually hold credentials are left out
+  unless they are named.
+- Add binaries for Intel Macs and support Linux systems with glibc 2.35 or newer.
+- Start every binary before publishing it, and publish `SHA256SUMS`.
+- Add `tuki --version`.
+
 ## 1.3.6 — 2026-12-31
 
 - Retry when the connection to OpenRouter cannot be established, including DNS
