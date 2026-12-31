@@ -34,9 +34,9 @@ async def test_text_is_wrapped_again_when_the_window_changes(ui):
     async with app.run_test(size=(120, 40)) as pilot:
         app.add_message("assistant", "word " * 60 + "THE-END")
         await pilot.resize_terminal(60, 24)
-        assert await wait_until(pilot, lambda: "THE-END" in visible(app))
         chat = app.query_one("#chat-log", ChatLog)
-        assert max(len(line.text.rstrip()) for line in chat.lines) <= chat.size.width
+        assert await wait_until(pilot, lambda: chat.size.width < 60 and "THE-END" in visible(app) and
+                                max(len(line.text.rstrip()) for line in chat.lines) <= chat.size.width)
 
 
 async def test_console_choice_of_the_user_wins(ui):
@@ -186,10 +186,9 @@ async def test_ctrl_c_stops_first_and_exits_on_the_second_press(ui):
         await pilot.press("ctrl+c")
         assert stopped and app._exit is False
         app.push_screen(SetupWizardScreen(app.controller.config))
-        await pilot.pause(0.3)
+        assert await wait_until(pilot, lambda: isinstance(app.screen, SetupWizardScreen))
         await pilot.press("ctrl+c")  # Closes the dialog only.
-        await pilot.pause()
-        assert not isinstance(app.screen, SetupWizardScreen) and app._exit is False
+        assert await wait_until(pilot, lambda: not isinstance(app.screen, SetupWizardScreen)) and app._exit is False
         app._exit_requested_at = 0
         await pilot.press("ctrl+c", "ctrl+c")
         assert app._exit is True
@@ -282,8 +281,11 @@ async def test_mascot_can_stay_still(ui, setting):
     updates = []
     app.anim.get_current_frame = lambda: updates.append(1) or ["x"]
     async with app.run_test(size=(160, 45)) as pilot:
-        await pilot.pause(0.6)
-    assert len(updates) == 1 if setting == "none" else len(updates) > 1
+        if setting == "full":
+            assert await wait_until(pilot, lambda: len(updates) > 1)
+        else:
+            await pilot.pause(0.6)
+            assert len(updates) == 1
 
 
 def test_hidden_characters_are_revealed():

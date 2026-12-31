@@ -100,6 +100,15 @@ async def test_tui_rejects_new_model_restriction_without_saving(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def appears(pilot, wizard, selector):
+    """Wait for a widget that a background task adds; slow machines need more than one pause."""
+    for _ in range(250):
+        if found := wizard.query(selector):
+            return found.first()
+        await pilot.pause(0.02)
+    raise AssertionError(f"{selector} did not appear")
+
+
 async def test_back_during_validation_cannot_confirm_a_stale_selection(monkeypatch):
     import asyncio
     import threading
@@ -119,17 +128,16 @@ async def test_back_during_validation_cannot_confirm_a_stale_selection(monkeypat
         async with app.run_test(size=(120, 45)) as pilot:
             await app.push_screen(wizard)
             await pilot.pause()
-            for _ in range(2):
-                wizard.query_one("#next-btn", Button).press()
-                await pilot.pause()
-            await wizard.workers.wait_for_complete()
-            choices = wizard.query_one("#coding-model-options", OptionList)
+            wizard.query_one("#next-btn", Button).press()
+            await appears(pilot, wizard, "#key-input")
+            wizard.query_one("#next-btn", Button).press()
+            choices = await appears(pilot, wizard, "#coding-model-options")
             choices.highlighted = 0
             choices.action_select()
             await pilot.pause()
             wizard.query_one("#next-btn", Button).press()
             await pilot.pause()
-            assert await asyncio.to_thread(entered.wait, 1)
+            assert await asyncio.to_thread(entered.wait, 5)
             assert wizard.query_one("#next-btn", Button).disabled
             wizard.query_one("#back-btn", Button).press()
             await pilot.pause()
