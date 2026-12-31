@@ -21,7 +21,7 @@ class Display:
         self.confirm_async = AsyncMock(return_value=True)
         self.errors, self.diffs = [], []
 
-    async def stream_response(self, stream):
+    async def stream_response(self, stream, text_calls=False):
         return "".join([chunk async for chunk in stream])
 
     def show_error(self, text):

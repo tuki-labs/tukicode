@@ -83,8 +83,8 @@ async def test_updates_arriving_while_the_interface_closes_are_ignored(ui):
         display.print("late message")
         app.update_status()
         app.add_message("system", "late message")
-        app.on_input_changed(SimpleNamespace(value="/risk"))
-        app.on_input_changed(SimpleNamespace(value="text"))
+        app.show_hints("/risk")
+        app.show_hints("text")
         await pilot.pause(0.3)
 
 
@@ -97,7 +97,7 @@ async def test_external_text_is_shown_literally(ui, literal):
     from unittest.mock import AsyncMock
     app, display = ui
     controller = app.controller
-    async with app.run_test(size=(160, 80)) as pilot:
+    async with app.run_test(size=(260, 80)) as pilot:
         chat = app.query_one("#chat-log", RichLog)
         shown = lambda selector: app.query_one(selector, Static).render().plain
 
@@ -144,7 +144,7 @@ async def test_security_check_shows_exactly_what_will_run(ui, literal, tool, arg
     loop.llm_client = SimpleNamespace(supports_tool_calling=True)
     loop._chat_and_stream = AsyncMock(return_value={"choices": [{"message": {"content": None, "tool_calls": [
         {"id": "1", "function": {"name": tool, "arguments": json.dumps({argument: literal})}}]}}]})
-    async with app.run_test(size=(160, 80)) as pilot:
+    async with app.run_test(size=(260, 80)) as pilot:
         chat = app.query_one("#chat-log", RichLog)
         task = asyncio.create_task(loop.run_turn("request"))
         assert await wait_until(pilot, lambda: app._confirm_future is not None or task.done())
@@ -157,7 +157,7 @@ async def test_security_check_shows_exactly_what_will_run(ui, literal, tool, arg
 @pytest.mark.asyncio
 async def test_help_shows_the_available_levels(ui):
     app, _ = ui
-    async with app.run_test(size=(160, 80)) as pilot:
+    async with app.run_test(size=(260, 80)) as pilot:
         await app.handle_command("/help")
         chat, status = app.query_one("#chat-log", RichLog), app.query_one("#status-bar", Static)
         assert await wait_until(pilot, lambda: text_of(chat).count("[low|medium|high]") == 2)

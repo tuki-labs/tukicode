@@ -157,7 +157,7 @@ class ConversationContext:
             self._drop_oldest()
         if self.token_count > self.context_window:
             raise ContextOverflowError(
-                "The conversation does not fit in the model's context window. Use /clear, choose a model "
+                "The conversation does not fit in the model's context window. Use /new, choose a model "
                 "with a larger context, or raise context_window in tukicode.toml.")
 
     def _shorten_old_outputs(self):
