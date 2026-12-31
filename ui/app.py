@@ -16,7 +16,7 @@ from agent.context import NOTE
 from agent_icon import TukiAnimation
 from ui.screens import ApiKeyScreen, ModelSelectScreen
 from ui.text import render_reply, safe_text
-from ui.widgets import ChatLog, Prompt
+from ui.widgets import ChatLog, LiveArea, Prompt
 
 ASK = "Ask anything...  (Enter sends, Ctrl+J adds a line)"
 YES, NO = ("y", "yes", "s", "si", "sí"), ("n", "no")
@@ -193,12 +193,12 @@ class TukiApp(App):
                 yield DirectoryTree(os.getcwd(), id="file-explorer")
             with Vertical(id="chat-area"):
                 yield ChatLog(id="chat-log")
-                with VerticalScroll(id="active-area"):
+                with LiveArea(id="active-area"):
                     yield Static("", id="active-response")
             with Vertical(id="console-area"):
                 yield Static("[bold cyan]LIVE CONSOLE[/bold cyan]", classes="console-header")
                 yield RichLog(id="console-log", wrap=False, highlight=False, markup=False)
-        with VerticalScroll(id="thinking-area"):
+        with LiveArea(id="thinking-area"):
             yield Static("", id="thinking-panel")
         yield Prompt(placeholder=ASK, id="input-bar")
         yield Static("Initializing...", id="status-bar")
@@ -378,6 +378,8 @@ class TukiApp(App):
             self._last_assistant_response = ""
             self.add_message("system", "New conversation started."
                              + (" The previous one was saved; see /history." if saved else ""))
+        elif cmd == "/undo":
+            self._undo()
         elif cmd == "/help":
             self.add_message("assistant", Text.from_markup(
 """[bold cyan]─── TukiCode Commands ───[/bold cyan]
@@ -389,6 +391,7 @@ class TukiApp(App):
 [bold magenta]/risk[/bold magenta] [dim]\\[low|medium|high][/dim]    → Set the highest tool risk allowed
 [bold magenta]/history[/bold magenta]                → Show past sessions
 [bold magenta]/new[/bold magenta]                    → Start a new conversation
+[bold magenta]/undo[/bold magenta]                   → Undo the file changes of the last request
 [bold magenta]/clear[/bold magenta]                  → Clear the screen; the conversation continues
 [bold magenta]/copy[/bold magenta] [dim]\\[n|all][/dim]           → Copy the last code block, block n, or the whole reply
 [bold magenta]/site[/bold magenta]                   → Open TukiCode website
@@ -445,6 +448,24 @@ class TukiApp(App):
         else:
             self.add_message("error", f"Unknown command: {cmd}. Type /help for a list.")
 
+    def _undo(self):
+        report = self.controller.undo()
+        if report is None:
+            self.add_message("system", "There are no file changes to undo. Changes made by shell commands are not recorded.")
+            return
+        request = " ".join(report.request.split())
+        text = Text("Undone: " if report.restored or report.removed else "Nothing could be undone: ", style="bold")
+        text.append((request[:80] + ("..." if len(request) > 80 else "") or "earlier changes") + "\n", style="not bold")
+        for title, paths in (("Restored", report.restored), ("Removed, because it was new", report.removed),
+                             ("Left as it is", report.skipped)):
+            for path in paths[:20]:
+                text.append(f"  {title}: ", style="not bold cyan").append(path.removeprefix(os.getcwd() + os.sep) + "\n", style="not bold")
+            if len(paths) > 20:
+                text.append(f"  {title}: {len(paths) - 20} more\n", style="not bold cyan")
+        text.append("Changes made by shell commands are not undone.", style="not bold dim")
+        self.add_message("system", text)
+        self.refresh_files()
+
     COMMAND_HINTS = {
         "/setup":    "→ Open configuration wizard",
         "/model":    "→ Switch AI model",
@@ -452,6 +473,7 @@ class TukiApp(App):
         "/risk":     "→ Set risk limit  [low|medium|high]",
         "/history":  "→ Show past sessions",
         "/new":      "→ Start a new conversation",
+        "/undo":     "→ Undo the last file changes",
         "/clear":    "→ Clear the screen",
         "/copy":     "→ Copy code       [n|all]",
         "/site":     "→ Open website",
@@ -623,28 +645,19 @@ class TukiApp(App):
         """Show files created or removed by the agent, keeping open folders open."""
         self.query_one("#file-explorer", DirectoryTree).reload()
 
-    @staticmethod
-    def _show_live(area: VerticalScroll, panel: Static, content: Text) -> None:
-        """Update a live panel, following its end unless the user scrolled up."""
-        follow = not area.has_class("visible") or area.is_vertical_scroll_end
-        panel.update(content)
-        area.add_class("visible")
-        if follow:
-            area.scroll_end(animate=False)
-
     def set_thinking(self, text: str, visible: bool):
-        area = self.query_one("#thinking-area", VerticalScroll)
+        area = self.query_one("#thinking-area", LiveArea)
         if visible:
-            self._show_live(area, self.query_one("#thinking-panel", Static),
-                            Text.assemble(("Thinking:", "bold yellow"), "\n", safe_text(text)))
+            area.show(self.query_one("#thinking-panel", Static),
+                      Text.assemble(("Thinking:", "bold yellow"), "\n", safe_text(text)))
         else:
             area.remove_class("visible")
 
     def update_active_response(self, text: str):
-        area = self.query_one("#active-area", VerticalScroll)
+        area = self.query_one("#active-area", LiveArea)
         if text:
-            self._show_live(area, self.query_one("#active-response", Static),
-                            Text.assemble(("TukiCode:", "bold cyan"), "\n", safe_text(text)))
+            area.show(self.query_one("#active-response", Static),
+                      Text.assemble(("TukiCode:", "bold cyan"), "\n", safe_text(text)))
         else:
             area.remove_class("visible")
 

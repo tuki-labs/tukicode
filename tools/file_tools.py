@@ -8,6 +8,7 @@ import sys
 
 from .base import RiskLevel, ToolResult, tool
 from .registry import registry
+from .undo import MAX_BYTES, FolderCopy, history
 from .workspace import (WorkspaceError, decode, digest, encode, is_link, ledger, main_newline, project_tree,
                         replace_file, resolve, syntax_warning, with_newlines, write_new)
 
@@ -75,6 +76,8 @@ class Edit:
         elif self.changed:
             replace_file(self.path, self.before, self.data)
         ledger.written(self.path, self.data, complete)
+        if self.changed:
+            history.record(self.path, self.before, self.data)
         return ToolResult(True, "", metadata={"diff": self.diff, "changed": self.changed, "path": str(self.path)})
 
 
@@ -223,10 +226,16 @@ def delete_file(path: str) -> ToolResult:
         p = _entry(path)
         if is_link(p):
             _remove_link(p)
+            history.record_loss(f"{p}: it was a link, and links are not restored.")
         elif p.is_dir():
             raise WorkspaceError(f"'{path}' is a directory. Use delete_directory to delete folders.")
-        else:
+        elif (info := p.stat()).st_size > MAX_BYTES // 2:
             p.unlink()
+            history.record_loss(f"{p}: it was too large to keep a copy.")
+        else:
+            data = p.read_bytes()
+            p.unlink()
+            history.record(p, data, None, info.st_mode)
     except (WorkspaceError, OSError) as e:
         return _failed("deleting file", e)
     ledger.forget(p)
@@ -240,6 +249,7 @@ def delete_directory(path: str) -> ToolResult:
         p = _entry(path)
         if is_link(p):
             _remove_link(p)
+            history.record_loss(f"{p}: it was a link, and links are not restored.")
             return ToolResult(True, f"Link '{p}' deleted. Its target was not touched.", metadata={"changed": True})
         if not p.is_dir():
             raise WorkspaceError(f"'{path}' is not a directory.")
@@ -255,6 +265,11 @@ def delete_directory(path: str) -> ToolResult:
         os.chmod(item, stat.S_IWRITE | stat.S_IREAD)
         function(item)
 
+    copy = FolderCopy(p)
+    if copy.problem:
+        history.record_loss(f"{p}: {copy.problem}.")
+    else:
+        history.record_folder(copy)
     handler = {"onexc" if sys.version_info >= (3, 12) else "onerror": allow_and_retry}
     try:
         shutil.rmtree(p, **handler)

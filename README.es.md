@@ -141,6 +141,7 @@ El agente recibe tu mensaje y entra directamente al loop ReAct. Piensa, llama he
 | `/copy [n\|all]` | Copia el último bloque de código, el bloque `n` o la respuesta entera |
 | `/history` | Muestra las sesiones recientes |
 | `/new` | Guarda esta conversación y empieza otra |
+| `/undo` | Deshace los cambios de archivos de la última petición, con o sin Git. Repítelo para retroceder más. Los archivos que cambiaste después no se tocan, y los cambios hechos por comandos no se incluyen |
 | `/clear` | Limpia la pantalla; la conversación continúa |
 | `/exit` | Sale y guarda la sesión |
 

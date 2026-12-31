@@ -20,6 +20,7 @@ How a message becomes changes in your project, which file does each part, and th
 | `tools/registry.py` | Lists the tools, checks their arguments and applies the risk limit |
 | `tools/workspace.py` | Paths, encodings, safe writing and the record of files read |
 | `tools/file_tools.py`, `tools/search_tools.py`, `tools/shell_tools.py` | The tools themselves |
+| `tools/undo.py` | Earlier contents of changed files, for `/undo` |
 | `tuki_native/` | File search in Rust; optional |
 | `ui/app.py`, `ui/screens.py`, `ui/widgets.py` | The interface, its dialogs and its own widgets (Textual) |
 | `ui/display.py` | Passes messages from the agent to the interface |

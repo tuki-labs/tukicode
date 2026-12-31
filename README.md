@@ -156,6 +156,7 @@ The agent receives your message and enters the ReAct loop directly. It thinks, c
 | `/copy [n\|all]` | Copy the last code block, block `n`, or the whole reply |
 | `/history` | Show recent sessions |
 | `/new` | Save this conversation and start another |
+| `/undo` | Undo the file changes of the last request, with or without Git. Repeat it to go further back. Files you changed afterwards are left alone, and changes made by shell commands are not covered |
 | `/clear` | Clear the screen; the conversation continues |
 | `/exit` | Exit and save the session |
 
