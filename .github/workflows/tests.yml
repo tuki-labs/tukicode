@@ -42,11 +42,6 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
-      - run: cargo generate-lockfile --manifest-path tuki_native/Cargo.toml
-      - uses: actions/upload-artifact@v4
-        with:
-          name: lock-${{ matrix.os }}
-          path: tuki_native/Cargo.lock
       - name: Check the Rust code
         run: |
           rustup toolchain install stable --profile minimal --component clippy

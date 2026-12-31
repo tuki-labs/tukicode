@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 mod search;
 
+/// Line number, whether it matches, and its text.
 type FoundLines = Vec<(usize, bool, String)>;
+/// The lines of each file, and notices for the reader.
+type SearchResult = (Vec<(PathBuf, FoundLines)>, Vec<String>);
 
 /// Search file contents. Returns ([(path, [(line number, is match, text)])], notices).
 #[pyfunction]
@@ -28,7 +31,7 @@ fn search_code(
     max_line_length: usize,
     max_file_size: u64,
     time_limit: f64,
-) -> PyResult<(Vec<(PathBuf, FoundLines)>, Vec<String>)> {
+) -> PyResult<SearchResult> {
     let pattern = compile(query, !case_sensitive)?;
     let options = search::Options {
         extensions,

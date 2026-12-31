@@ -26,6 +26,11 @@ This section guides you through submitting a bug report. Following these guideli
 1. Clone your fork locally.
 2. Install dependencies: `pip install -r requirements.txt`
 3. Run TukiCode locally: `python tuki.py`
+4. Run the tests: `python -m pytest -q`
+
+Rust is optional. Without it, searches use the same code in Python. To work on `tuki_native`, install Rust and `maturin`, then run `pip install ./tuki_native`. Pull requests compile and test it on Windows and Linux.
+
+Change the version in `version.py` only; the package and `tuki --version` read it from there. A release tag must match it.
 
 ## Code of Conduct
 Please note that this project is released with a Contributor Code of Conduct. By participating in this project you agree to abide by its terms. Let's build a welcoming, inclusive, and respectful community!

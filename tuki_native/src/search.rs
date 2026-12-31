@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::FoundLines;
+use crate::{FoundLines, SearchResult};
 
 /// Files read at a time. Results are joined in order, so equal searches give equal answers.
 const BATCH: usize = 256;
@@ -26,7 +26,7 @@ enum Outcome {
     TooLarge,
 }
 
-pub fn search(pattern: &Regex, root: &Path, options: &Options) -> (Vec<(PathBuf, FoundLines)>, Vec<String>) {
+pub fn search(pattern: &Regex, root: &Path, options: &Options) -> SearchResult {
     let mut results = Vec::new();
     let mut notices = Vec::new();
     let (mut matches, mut large) = (0, 0);
@@ -144,10 +144,11 @@ fn cut(line: &str, position: usize, max_length: usize) -> String {
 /// Text of a file in UTF-8, UTF-16 with a mark, or a Western single-byte encoding. None for binary files.
 fn decode(data: Vec<u8>) -> Option<String> {
     let utf16 = |little: bool| {
-        let units = data[2..].chunks_exact(2).map(|pair| {
-            let pair = [pair[0], pair[1]];
-            if little { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) }
-        });
+        let (pairs, rest) = data[2..].as_chunks::<2>();
+        if !rest.is_empty() {
+            return None;
+        }
+        let units = pairs.iter().map(|&pair| if little { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) });
         char::decode_utf16(units).collect::<Result<String, _>>().ok()
     };
     if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
