@@ -203,7 +203,13 @@ class TukiApp(App):
                 step_info = f" | Plan: {step}/{total}"
 
         status = f"Mode: {mode} | Model: {model} | Tokens: {tokens} | Autonomy: {autonomy}{step_info}"
-        self.query_one("#status-bar").update(Text(status))
+        self._show_status(Text(status))
+
+    def _show_status(self, content: Text) -> None:
+        try:
+            self.query_one("#status-bar").update(content)
+        except NoMatches:
+            pass  # Events can still arrive while the interface closes.
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         text = event.value.strip()
@@ -365,11 +371,10 @@ class TukiApp(App):
 
     def on_input_changed(self, event: Input.Changed) -> None:
         value = event.value
-        status = self.query_one("#status-bar")
         if value.startswith("/") and not self._is_running:
             matches = {k: v for k, v in self.COMMAND_HINTS.items() if k.startswith(value.split()[0])}
             if matches:
-                status.update(Text("   ").join(
+                self._show_status(Text("   ").join(
                     Text.assemble((k, "cyan"), f" {v}") for k, v in list(matches.items())[:4]))
             else:
                 self.update_status()
@@ -501,7 +506,10 @@ class TukiApp(App):
         Strings are shown literally, except "system" strings: those are written by
         TukiCode and may use markup. Pass a Text to show anything else as system.
         """
-        log = self.query_one("#chat-log")
+        try:
+            log = self.query_one("#chat-log")
+        except NoMatches:
+            return  # Events can still arrive while the interface closes.
         
         if isinstance(text, str):
             if role in ["assistant", "user"] and ("#" in text or "**" in text or "```" in text):

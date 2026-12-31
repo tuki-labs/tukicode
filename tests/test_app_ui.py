@@ -81,6 +81,10 @@ async def test_updates_arriving_while_the_interface_closes_are_ignored(ui):
         app.update_mascot()
         display.show_tool_result("write_file", ToolResult(True, "written"))
         display.print("late message")
+        app.update_status()
+        app.add_message("system", "late message")
+        app.on_input_changed(SimpleNamespace(value="/risk"))
+        app.on_input_changed(SimpleNamespace(value="text"))
         await pilot.pause(0.3)
 
 
@@ -155,8 +159,7 @@ async def test_help_shows_the_available_levels(ui):
     app, _ = ui
     async with app.run_test(size=(160, 80)) as pilot:
         await app.handle_command("/help")
-        await pilot.pause()
-        assert text_of(app.query_one("#chat-log", RichLog)).count("[low|medium|high]") == 2
+        chat, status = app.query_one("#chat-log", RichLog), app.query_one("#status-bar", Static)
+        assert await wait_until(pilot, lambda: text_of(chat).count("[low|medium|high]") == 2)
         app.query_one("#input-bar").value = "/risk"
-        await pilot.pause()
-        assert "[low|medium|high]" in app.query_one("#status-bar", Static).render().plain
+        assert await wait_until(pilot, lambda: "[low|medium|high]" in status.render().plain)
