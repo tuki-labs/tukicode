@@ -80,7 +80,7 @@ def test_terminal_codes_are_removed(raw, clean):
 
 @pytest.mark.parametrize("command", [
     "rm -rf /", "sudo rm -fr /*", "rm -r -f ~", "cd x && rm -rf $HOME", "rmdir /s /q c:\\", "rd /q /s C:\\Windows",
-    "del /s /q c:\\*", "Remove-Item c:\\ -Recurse -Force", "rm -rf ../../../../../../../../../../../../..",
+    "del /s /q c:\\*", "Remove-Item c:\\ -Recurse -Force", "rm -rf ../../../../../../../../../../../../..", "rd /s /q d:\\", "rm -rf d:/x/..", "rm -rf ..", "rm -rf .",
 ])
 def test_deleting_the_system_is_blocked(command):
     from tools.shell_tools import is_blocked
@@ -88,7 +88,7 @@ def test_deleting_the_system_is_blocked(command):
 
 
 @pytest.mark.parametrize("command", [
-    "rmdir /s /q build", "rm -rf /tmp/build", "rm -rf node_modules dist", "rm -rf ./out/*", "rm notes.txt", "del /q a.txt",
+    "rmdir /s /q build", "rm -rf /tmp/build", "rm -rf node_modules dist", "rm -rf ./out/*", "rm -rf *", "rm notes.txt", "del /q a.txt",
 ])
 def test_deleting_project_folders_is_allowed(command):
     from tools.shell_tools import is_blocked

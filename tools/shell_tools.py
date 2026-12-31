@@ -333,14 +333,16 @@ def _is_protected(target: str, cwd: str) -> bool:
     path = re.sub(r"(?i)^(?:~|\$home|\$\{home\}|\$env:userprofile|%userprofile%)(?=$|[\\/])", lambda m: home, target)
     path = re.sub(r"(?i)^(?:%systemdrive%|\$env:systemdrive)", "c:", path).replace("\\", "/").lower()
     path = re.sub(r"/+", "/", path)
-    path = re.sub(r"/\*(?:\.\*)?$", "/", path)  # Everything inside a folder is as bad as the folder.
-    if re.fullmatch(r"/|[a-z]:/?", path):
-        return True
+    project = pathlib.PurePath(os.path.abspath(cwd))
     if not re.match(r"/|[a-z]:", path):
-        path = f"{pathlib.Path(cwd).as_posix().lower()}/{path}"
-    path = os.path.normpath(path).replace("\\", "/")
-    parents = [home] + [parent.as_posix().lower() for parent in pathlib.PurePath(home).parents]
-    return path in parents or path in _SYSTEM_FOLDERS
+        path = f"{project.as_posix().lower()}/{path}"
+    contents = re.search(r"/\*(?:\.\*)?$", path)  # Everything inside a folder is as bad as the folder.
+    path = os.path.normpath(path[:contents.start()] + "/" if contents else path).replace("\\", "/")
+    if re.fullmatch(r"/+|[a-z]:/?\.?", path):
+        return True
+    # A project's own contents may be cleaned; the project itself and what contains it may not be deleted.
+    parents = [home, *pathlib.PurePath(home).parents, *project.parents] + ([] if contents else [project])
+    return path in _SYSTEM_FOLDERS or path in {pathlib.PurePath(p).as_posix().lower() for p in parents}
 
 
 def is_blocked(command: str, cwd: str = None) -> bool:
