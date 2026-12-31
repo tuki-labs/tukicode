@@ -60,7 +60,7 @@ Messages written by the program start with `[TukiCode]`. Reminders are sent with
 - **Risk and autonomy are different.** `risk_level` blocks tools; `autonomy_level` decides how often you are asked.
 - **Edits are shown before they are approved**, and what you approved is exactly what is written.
 - **Files are written completely or not at all**: to a temporary file first, then replaced. Encoding and line endings are kept.
-- **A file is not overwritten if it changed** after the agent read it, or if the agent has not read it.
+- **A file is not overwritten if it changed** after the agent read it. Replacing a whole file also requires having read it completely.
 - **Text from outside is never interpreted as formatting.** Models, files and commands go through `safe_text` or `reveal`, which make control characters visible. Only strings written in TukiCode may use Rich markup.
 - **Commands** that would delete a drive, your home folder, the project or its parent folders are blocked. This is a safety net and not a sandbox: commands run with your permissions.
 
