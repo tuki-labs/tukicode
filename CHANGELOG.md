@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.6 — 2026-12-17
+## 1.3.6 — 2026-12-31
 
 - Retry when the connection to OpenRouter cannot be established, including DNS
   failures, instead of ending the turn.
