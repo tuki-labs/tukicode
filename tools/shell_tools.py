@@ -304,9 +304,10 @@ _TOKEN = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
 _SCRIPT = re.compile(r"""(?<![\w.-])(?:
         (?:cmd|powershell|pwsh|(?:ba|z|da|a)?sh|su)(?:\.exe)?["']?(?:\s+[^\s"';&|]+){0,20}?
             \s+(?:/\S*[ck]|-[a-z]*c|-command|-argumentlist)
-      | (?:powershell|pwsh)(?:\.exe)?["']? | eval | iex | invoke-expression
+      | ssh(?:\.exe)?(?:\s+[^\s"';&|]+){1,20}? | (?:powershell|pwsh)(?:\.exe)?["']? | eval | iex | invoke-expression
     )\s+\\?["']""", re.IGNORECASE | re.VERBOSE)
 _DELETE_COMMANDS = {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri"}
+_SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([\w./~][^`\n]*)`")
 _SYSTEM_FOLDERS = {"/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/sbin", "/system", "/usr", "/users",
                    "/var", "/applications", "/library", "c:/windows", "c:/users", "c:/program files",
                    "c:/program files (x86)", "c:/programdata"}
@@ -319,7 +320,19 @@ def recursive_delete_targets(command: str) -> list[str]:
     every line and every part between separators is read as a command.
     """
     command = re.sub(r"(?<=\s)\\\r?\n", " ", command).replace("\\;", " ;")
-    texts = [command] + [command[match.end():].replace('\\"', '"') for match in _SCRIPT.finditer(command)]
+    command = re.sub(r"(?i)(?<![\w.\\/-])(rmdir|rd|del|erase)(?=/[a-z])", r"\1 ", command)  # rd/s/q
+    command = re.sub(r"(?i)([{(])(?=(?:rm|rmdir|rd|del|erase|remove-item|ri)\s)", r"\1 ", command)  # %{ri x}
+    scripts = [command[match.end():].replace('\\"', '"') for match in _SCRIPT.finditer(command)]
+    texts = []
+    for text in [command] + scripts:
+        # What is inside $(...) or `...` is a command of its own, and one argument of the outer one.
+        for _ in range(10):
+            inner = [match[1] or match[2] or "" for match in _SUBSTITUTION.finditer(text)]
+            if not inner:
+                break
+            texts += inner
+            text = _SUBSTITUTION.sub("(output)", text)
+        texts.append(text)
     targets = []
     for part in (part for text in texts for part in re.split(r"[;&|\n]+", text)):
         tokens = [token.replace('"', "").replace("'", "") for token in _TOKEN.findall(part)]
@@ -330,7 +343,7 @@ def recursive_delete_targets(command: str) -> list[str]:
             dos = [t for t in rest if re.fullmatch(r"(?:/[a-z](?::\w+)?)+", t, re.IGNORECASE)] \
                 if name in ("rmdir", "rd", "del", "erase") else []
             flags = dos + [t for t in rest if t.startswith("-")]
-            if index and tokens[index - 1].lower() == "git" and "--cached" in flags:
+            if "git" in names[:index] and "--cached" in flags:
                 break  # The files stay where they are.
             recursive = any("/s" in f.lower() for f in dos) or any(
                 f.lower() in ("--recursive", "-recurse") or (name in ("remove-item", "ri") and f.lower().startswith("-r"))

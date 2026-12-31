@@ -250,3 +250,24 @@ def test_a_file_in_a_linked_folder_returns_to_its_first_version(tmp_path):
     history.begin("edit")
     assert patch_file(str(link / "a"), "original", "new").success and delete_file(str(link / "a")).success
     assert not history.undo().skipped and (real / "a").read_text() == "original"
+
+
+def test_permissions_return_when_a_file_was_deleted_and_written_again(tmp_path):
+    file = tmp_path / "run.sh"
+    file.write_text("a")
+    file.chmod(0o555)
+    before = os.stat(file).st_mode
+    history.begin("replace")
+    if sys.platform == "win32":
+        file.chmod(0o666)  # Windows does not delete read-only files.
+        before = os.stat(file).st_mode
+    assert delete_file(str(file)).success and write_file(str(file), "b").success
+    assert not history.undo().skipped and file.read_text() == "a" and os.stat(file).st_mode == before
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Names differ by their case elsewhere")
+def test_a_restored_name_keeps_its_case(tmp_path):
+    (tmp_path / "README.md").write_text("x")
+    history.begin("delete")
+    assert delete_file(str(tmp_path / "readme.md")).success and history.undo().restored
+    assert os.listdir(tmp_path) == ["README.md"]

@@ -211,7 +211,8 @@ def _entry(path: str) -> pathlib.Path:
     if not isinstance(path, str) or not path.strip():
         raise WorkspaceError("The path is empty. Nothing was deleted.")
     p = pathlib.Path(os.path.abspath(os.path.expanduser(path)))
-    p = p.parent.resolve() / p.name  # The same path that the other tools record.
+    # The same path that the other tools record, with the real upper and lower case.
+    p = p.parent.resolve() / p.name if is_link(p) else p.resolve()
     if not os.path.lexists(p):
         raise WorkspaceError(f"'{path}' does not exist.")
     return p

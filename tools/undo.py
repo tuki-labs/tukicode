@@ -185,6 +185,8 @@ class ChangeHistory:
                 os.chmod(path, change.mode)
         else:
             replace_file(path, current, change.before)
+            if change.mode is not None:  # It was deleted and written again.
+                os.chmod(path, change.mode)
 
 
 class FolderCopy:
