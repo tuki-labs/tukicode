@@ -1,125 +1,231 @@
-use pyo3::prelude::*;
 use rayon::prelude::*;
 use regex::Regex;
-use std::path::Path;
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use crate::DEFAULT_IGNORE;
+use crate::{FoundLines, SearchResult};
 
-fn should_ignore(name: &str) -> bool {
-    DEFAULT_IGNORE.contains(&name)
+/// Files read at a time. Results are joined in order, so equal searches give equal answers.
+const BATCH: usize = 256;
+
+pub struct Options {
+    pub extensions: Vec<String>,
+    pub context: usize,
+    pub max_matches: usize,
+    pub ignored: Vec<String>,
+    pub max_line_length: usize,
+    pub max_file_size: u64,
+    pub deadline: Instant,
 }
 
-/// Searches for a pattern in files under `path`.
-/// Uses Rayon for parallel file search across CPU cores.
-/// Respects .gitignore via the `ignore` crate when available.
-/// Returns up to `max_results` matches formatted as "file:line:content".
-#[pyfunction]
-#[pyo3(signature = (query, path, file_extensions=None, case_sensitive=false, context_lines=2, max_results=50))]
-pub fn search_code(
-    query: &str,
-    path: &str,
-    file_extensions: Option<Vec<String>>,
-    case_sensitive: bool,
-    context_lines: usize,
-    max_results: usize,
-) -> PyResult<Vec<String>> {
-    let root = Path::new(path);
-    if !root.exists() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            format!("Path '{}' does not exist.", path),
-        ));
-    }
+enum Outcome {
+    /// The lines to show and the number of matches among them.
+    Found(FoundLines, usize),
+    Nothing,
+    TooLarge,
+}
 
-    let pattern = if case_sensitive {
-        Regex::new(query)
+pub fn search(pattern: &Regex, root: &Path, options: &Options) -> SearchResult {
+    let mut results = Vec::new();
+    let mut notices = Vec::new();
+    let (mut matches, mut large) = (0, 0);
+    let mut files: Box<dyn Iterator<Item = PathBuf>> = if root.is_file() {
+        Box::new(std::iter::once(root.to_path_buf()))
     } else {
-        Regex::new(&format!("(?i){}", query))
+        Box::new(walk(root, options.ignored.clone(), None, true).filter(|path| wanted(path, &options.extensions)))
     };
 
-    let re = match pattern {
-        Ok(r) => r,
-        Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(
-            format!("Invalid regex: {}", e),
-        )),
-    };
-
-    let exts: Option<Vec<String>> = file_extensions.map(|v| {
-        v.into_iter().map(|e| e.trim_start_matches('.').to_lowercase()).collect()
-    });
-
-    // ── Phase 1: Collect files using the `ignore` crate (respects .gitignore) ──
-    let files: Vec<_> = ignore::WalkBuilder::new(root)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !should_ignore(&name)
-        })
-        .build()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map_or(false, |ft| ft.is_file()))
-        .filter(|e| {
-            if let Some(ref exts) = exts {
-                e.path()
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(|ext| exts.contains(&ext.to_lowercase()))
-                    .unwrap_or(false)
-            } else {
-                true
-            }
-        })
-        .collect();
-
-    // ── Phase 2: Search files in parallel with Rayon ──
-    let results = Mutex::new(Vec::<String>::new());
-
-    files.par_iter().for_each(|entry| {
-        // Early exit if we already have enough results
-        {
-            let r = results.lock().unwrap();
-            if r.len() >= max_results {
-                return;
-            }
+    'search: loop {
+        let batch: Vec<PathBuf> = files.by_ref().take(BATCH).collect();
+        if batch.is_empty() {
+            break;
         }
-
-        let content = match std::fs::read_to_string(entry.path()) {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-
-        let lines: Vec<&str> = content.lines().collect();
-        let mut local_results: Vec<String> = Vec::new();
-
-        for (i, line) in lines.iter().enumerate() {
-            if re.is_match(line) {
-                let start = i.saturating_sub(context_lines);
-                let end = (i + context_lines + 1).min(lines.len());
-                for j in start..end {
-                    local_results.push(format!(
-                        "{}:{}:{}",
-                        entry.path().display(),
-                        j + 1,
-                        lines[j]
-                    ));
+        if Instant::now() > options.deadline {
+            notices.push("The search was stopped after 20 seconds, so it is incomplete.".to_string());
+            break;
+        }
+        // One match more than allowed reveals that some are left out.
+        let limit = options.max_matches - matches + 1;
+        let outcomes: Vec<Outcome> = batch.par_iter().map(|path| search_file(pattern, path, limit, options)).collect();
+        for (path, outcome) in batch.into_iter().zip(outcomes) {
+            match outcome {
+                Outcome::Nothing => {}
+                Outcome::TooLarge => large += 1,
+                Outcome::Found(mut lines, mut count) => {
+                    let left = options.max_matches - matches;
+                    if count > left {
+                        lines = search_again(pattern, &path, left, options);
+                        count = left;
+                        matches += count + 1;
+                    } else {
+                        matches += count;
+                    }
+                    if !lines.is_empty() {
+                        results.push((path, lines));
+                    }
+                    if matches > options.max_matches {
+                        notices.push(format!(
+                            "Only the first {} matches are shown; there are more.",
+                            options.max_matches
+                        ));
+                        break 'search;
+                    }
                 }
             }
         }
-
-        if !local_results.is_empty() {
-            let mut r = results.lock().unwrap();
-            let remaining = max_results.saturating_sub(r.len());
-            r.extend(local_results.into_iter().take(remaining));
-        }
-    });
-
-    Ok(results.into_inner().unwrap())
+    }
+    if large > 0 {
+        notices.push(format!("{large} files larger than 5 MB were not searched."));
+    }
+    (results, notices)
 }
 
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(search_code, m)?)?;
-    Ok(())
+/// The same file with fewer matches, after earlier files used part of the limit.
+fn search_again(pattern: &Regex, path: &Path, limit: usize, options: &Options) -> FoundLines {
+    if limit == 0 {
+        return Vec::new();
+    }
+    match search_file(pattern, path, limit, options) {
+        Outcome::Found(lines, _) => lines,
+        _ => Vec::new(),
+    }
+}
+
+fn search_file(pattern: &Regex, path: &Path, limit: usize, options: &Options) -> Outcome {
+    match std::fs::metadata(path) {
+        Ok(info) if info.len() > options.max_file_size => return Outcome::TooLarge,
+        Ok(_) => {}
+        Err(_) => return Outcome::Nothing,
+    }
+    let Some(text) = std::fs::read(path).ok().and_then(decode) else {
+        return Outcome::Nothing;
+    };
+    let lines: Vec<&str> = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
+    let found: BTreeMap<usize, usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(number, line)| pattern.find(line).map(|m| (number, line[..m.start()].chars().count())))
+        .take(limit)
+        .collect();
+    if found.is_empty() {
+        return Outcome::Nothing;
+    }
+    let mut shown: BTreeMap<usize, ()> = BTreeMap::new();
+    for &number in found.keys() {
+        for near in number.saturating_sub(options.context)..(number + options.context + 1).min(lines.len()) {
+            shown.insert(near, ());
+        }
+    }
+    let output = shown
+        .keys()
+        .map(|&number| {
+            let position = found.get(&number);
+            let text = cut(lines[number], position.copied().unwrap_or(0), options.max_line_length);
+            (number + 1, position.is_some(), text)
+        })
+        .collect();
+    Outcome::Found(output, found.len())
+}
+
+/// Keep the part of a long line around the match.
+fn cut(line: &str, position: usize, max_length: usize) -> String {
+    let length = line.chars().count();
+    if length <= max_length {
+        return line.to_string();
+    }
+    let start = position.saturating_sub(max_length / 3).min(length - max_length);
+    let kept: String = line.chars().skip(start).take(max_length).collect();
+    let before = if start > 0 { "..." } else { "" };
+    let after = if start + max_length < length { "..." } else { "" };
+    format!("{before}{kept}{after}")
+}
+
+/// Text of a file in UTF-8, UTF-16 with a mark, or a Western single-byte encoding. None for binary files.
+fn decode(data: Vec<u8>) -> Option<String> {
+    let utf16 = |little: bool| {
+        let (pairs, rest) = data[2..].as_chunks::<2>();
+        if !rest.is_empty() {
+            return None;
+        }
+        let units = pairs.iter().map(|&pair| if little { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) });
+        char::decode_utf16(units).collect::<Result<String, _>>().ok()
+    };
+    if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(data[3..].to_vec()).ok();
+    }
+    if data.starts_with(&[0xFF, 0xFE]) {
+        return utf16(true);
+    }
+    if data.starts_with(&[0xFE, 0xFF]) {
+        return utf16(false);
+    }
+    if data[..data.len().min(8192)].contains(&0) {
+        return None;
+    }
+    Some(match String::from_utf8(data) {
+        Ok(text) => text,
+        Err(error) => error.into_bytes().into_iter().map(char::from).collect(),
+    })
+}
+
+fn wanted(path: &Path, extensions: &[String]) -> bool {
+    let name = path.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if is_secret(&name) {
+        return false;
+    }
+    extensions.is_empty()
+        || path
+            .extension()
+            .is_some_and(|extension| extensions.contains(&extension.to_string_lossy().to_lowercase()))
+}
+
+/// Hidden files are searched, but credentials must not reach a model by accident.
+fn is_secret(name: &str) -> bool {
+    let template = [".env.example", ".env.sample", ".env.template"].contains(&name);
+    (name == ".env" || (name.starts_with(".env.") && !template))
+        || [".pem", ".key", ".p12", ".pfx"].iter().any(|ending| name.ends_with(ending))
+        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".npmrc", ".pypirc", ".git-credentials"]
+            .contains(&name)
+}
+
+/// Files below root in a stable order, without entering ignored folders or links.
+fn walk(root: &Path, ignored: Vec<String>, max_depth: Option<usize>, use_gitignore: bool) -> impl Iterator<Item = PathBuf> {
+    ignore::WalkBuilder::new(root)
+        .standard_filters(false)
+        .git_ignore(use_gitignore)
+        .git_exclude(use_gitignore)
+        .git_global(use_gitignore)
+        .parents(use_gitignore)
+        .follow_links(false)
+        .max_depth(max_depth)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(move |entry| {
+            entry.depth() == 0 || !ignored.iter().any(|name| entry.file_name() == name.as_str())
+        })
+        .build()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+        .map(ignore::DirEntry::into_path)
+}
+
+pub fn find(
+    pattern: &Regex,
+    root: &Path,
+    whole_path: bool,
+    max_depth: usize,
+    ignored: Vec<String>,
+    limit: usize,
+) -> Vec<PathBuf> {
+    walk(root, ignored, Some(max_depth.max(1)), false)
+        .filter(|path| {
+            let text = if whole_path {
+                path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+            } else {
+                path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+            };
+            pattern.is_match(&text)
+        })
+        .take(limit)
+        .collect()
 }

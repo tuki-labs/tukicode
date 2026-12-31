@@ -1,7 +1,8 @@
 ollama
 rich
-typer[all]
-prompt-toolkit
+typer
+httpx
+markdown-it-py
 pytest
 pytest-asyncio
 pyperclip

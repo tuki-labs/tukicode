@@ -123,9 +123,13 @@ def search_code(query: str, path: str, file_extensions: list = None, case_sensit
     extensions, context = _extensions(file_extensions), min(max(context_lines, 0), 10)
     if _native:
         try:
-            return ToolResult(True, _format(*_native.search_code(
+            results, notices = _native.search_code(
                 query, str(root), extensions, case_sensitive, context, MAX_MATCHES, sorted(IGNORED_DIRS),
-                MAX_LINE_LENGTH, MAX_FILE_SIZE, TIME_LIMIT)))
+                MAX_LINE_LENGTH, MAX_FILE_SIZE, TIME_LIMIT)
+            output = _format(results, notices)
+            if not results and root.is_dir():
+                output += " Files excluded by .gitignore were not searched; to search one, give its path."
+            return ToolResult(True, output)
         except ValueError:
             pass  # A Python-only expression, such as a lookahead.
     return ToolResult(True, _format(*_python_search(pattern, root, extensions, context)))
@@ -184,10 +188,14 @@ def find_files(pattern: str, root: str = ".", max_depth: int = 20, ignore: list 
     if not p.is_dir():
         return ToolResult(False, "", f"Directory '{root}' does not exist.")
     whole_path = "/" in pattern.replace("\\", "/").removeprefix("./")
+    found = None
     if _native:
-        found = _native.find_files(regex, str(p), whole_path, max_depth, sorted(IGNORED_DIRS | set(ignore or ())),
-                                   MAX_FOUND + 1)
-    else:
+        try:
+            found = list(map(str, _native.find_files(regex, str(p), whole_path, max(max_depth, 1),
+                                                     sorted(IGNORED_DIRS | set(ignore or ())), MAX_FOUND + 1)))
+        except ValueError:
+            pass
+    if found is None:
         found = []
         for file in walk_files(p, ignore, max_depth):
             if compiled.match(file.relative_to(p).as_posix() if whole_path else file.name):

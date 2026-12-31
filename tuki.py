@@ -29,8 +29,18 @@ class Risk(str, Enum):
 app = typer.Typer(help="TukiCode - CLI Programming Agent")
 
 
+def show_version(requested: bool):
+    if requested:
+        from tools.search_tools import _native
+        from version import __version__
+        print(f"TukiCode {__version__} (native search: {'yes' if _native else 'no'})")
+        raise typer.Exit()
+
+
 @app.callback(invoke_without_command=True)
-def start(ctx: typer.Context):
+def start(ctx: typer.Context,
+          version: bool = typer.Option(False, "--version", callback=show_version, is_eager=True,
+                                       help="Show the version and exit")):
     if ctx.invoked_subcommand is None:
         chat(session_id=None, model=None, risk=None)
 

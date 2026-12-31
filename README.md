@@ -26,8 +26,8 @@
 
 ## What's New
 
-- **Rust Native Engine (`tuki_native`)** - Replaces performance-critical Python operations (file system, code searching, terminal I/O) with zero-cost Rust bindings for maximum speed.
-- **Multiple Tool Calls** - The agent accepts several tool calls per turn and executes them sequentially. Native code search uses Rayon to search files in parallel.
+- **Fast Code Search in Rust (`tuki_native`)** - Code and file search read files in parallel in Rust, without blocking the interface. Installations without the module use the same search in Python.
+- **Multiple Tool Calls** - The agent accepts several tool calls per turn and executes them in order.
 - **Prompt Caching** - Native support for Anthropic context caching, slashing token costs and radically improving Time To First Token (TTFT).
 - **Smart Background Shell** - Long-running commands no longer fail due to timeouts; they are transparently relegated to a background process (with smart Anti-Loop monitoring) while the UI continues showing live progress.
 - **True Cross-Platform** - The prompt engine dynamically detects your OS (Windows, macOS, Linux) to adapt shell commands and paths automatically.
@@ -191,50 +191,26 @@ The agent receives your message and enters the ReAct loop directly. It thinks, c
 
 ---
 
-## Rust Native Engine (`tuki_native`)
+## Native Search (`tuki_native`)
 
-`tuki_native` is a native extension written in Rust that compiles and integrates directly into TukiCode (which is written in Python) using a library called PyO3.
+`tuki_native` is a small Rust extension, connected to Python with PyO3. It has two functions: `search_code` and `find_files`. Reading thousands of files is the one task where Python takes seconds; the rest of a turn is spent waiting for the model, so it stays in Python, where it is easier to read and change.
 
-In simple terms: it allows TukiCode to execute its heaviest tasks using the extreme power and speed of Rust, while maintaining the ease of use and asynchronous architecture of Python for business logic and AI.
+- Files are read in parallel, and results always come in the same order.
+- Python keeps running meanwhile, so the interface and `Ctrl+S` respond.
+- In a Git repository, files excluded by `.gitignore` are skipped when searching contents, and the agent is told so if nothing is found.
+- Files that usually hold credentials, such as `.env` and private keys, are not searched unless you name them.
 
-### Why was it created?
-
-Python is excellent for orchestrating AI agents and making asynchronous network requests, but it is slow for CPU-intensive and input/output (I/O) tasks. Before `tuki_native`, operations such as:
-
-- Reading and searching through thousands of code files in a large project.
-- Building the directory tree of a complete repository.
-- Cleaning and parsing hundreds of lines of text from a terminal (ANSI codes, colors, cursor movements).
-
-...would block Python's main thread or take too long, making TukiCode feel somewhat slow in large repositories. `tuki_native` eliminates these bottlenecks by providing zero-cost bindings, making the agent respond almost instantly in these critical operations.
-
-### How is it structured inside?
-
-The source code in `tuki_native/src/` is divided into highly optimized modules:
-
-#### 1. File System Module (`fs.rs`)
-It is responsible for traversing the hard drive ultra-fast using Rust's `walkdir` library.
-- **`get_project_tree`**: Generates the project map/tree instantly. It automatically filters heavy and useless folders for the context (like `node_modules`, `.git`, `venv`, `target`, etc.).
-- **`find_files`**: Finds files by glob match or extension in milliseconds, skipping ignored folders at the OS level to save resources.
-- **`list_dir`**: Lists directory contents with much higher efficiency than Python's `os.listdir`.
-
-#### 2. Search Module (`search.rs`)
-- **`search_code`**: Replaces slow searches with pure Python regular expressions. It uses Rust's regular expression engine (`regex`) to search for text or patterns within the user's code. It is capable of crawling safely, respecting limits and filtering by extensions, returning fragments with context lines.
-
-#### 3. Terminal/PTY Module (`pty.rs`)
-TukiCode's interactive terminal generates a lot of "visual noise" (control codes, carriage returns, ANSI colors). Cleaning this in Python using `re.sub()` in each execution of the agent loop was very expensive.
-- **Ultra-fast cleaning**: Contains functions like `strip_control_sequences`, `strip_ansi`, and `truncate_output`.
-- **Memory Optimization**: Uses `OnceLock` to pre-compile regular expressions in memory (cached) only once when the program starts. When Python calls these functions, the CPU cost is practically zero.
+The release binaries include it. To check your installation, run `tuki --version`. To build it from source you need Rust: `pip install maturin`, then `pip install ./tuki_native`.
 
 ---
 
-## Optimized ReAct Loop
+## How a turn works
 
-TukiCode incorporates a highly optimized asynchronous reasoning loop to prevent bottlenecks and UI freezes, especially in large projects:
-
-- **Asynchronous Memory Compression:** When the conversation history fills up, the agent summarizes it in a 100% non-blocking manner, displaying a visual indicator without halting the application.
-- **Context Bloat Prevention:** Massive tool outputs (like reading thousands of lines or listing giant directories) are automatically truncated to a manageable size before being saved to the LLM's history. This keeps the "Time To First Token" (TTFT) extremely low and reduces costs.
-- **Realistic Token Estimation:** The engine uses algorithms tuned for source code (which has abundant symbols and keywords) to calculate the actual tokens in context, preventing token limit errors.
-- **Strict Anti-Loop:** If the AI model makes a mistake and enters a blind loop repeating the same failed tool, the engine interrupts it on the second failed attempt, injecting a corrective message and saving expensive API calls.
+- **Memory that fits.** Messages, tool calls, tool definitions and room for the reply are counted against the model's context window. Old tool output is shortened first, which needs no model request. Only then are old messages summarised, and your request is always kept.
+- **Replies that arrive cut are continued**, and an incomplete tool call is never executed.
+- **Repetition is judged by results.** Running the tests again after an edit is progress; reading the same unchanged file again is not. After several actions without anything new, the agent stops and says what is missing.
+- **Edits are shown before you approve them.** Files are written completely or not at all. A file that you changed after the agent read it is never overwritten.
+- **New syntax errors** in Python, JSON and TOML files are reported to the model immediately, so that it can fix them.
 
 ---
 
@@ -242,7 +218,7 @@ TukiCode incorporates a highly optimized asynchronous reasoning loop to prevent 
 
 ```
 tuki.py              <- CLI entry point (Typer)
-tuki_native/         <- High-performance Rust extension (PyO3)
+tuki_native/         <- Code search in Rust (PyO3)
 core/
   controller.py      <- TukiController (Business Logic and LLM Management)
 agent/

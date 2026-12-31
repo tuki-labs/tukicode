@@ -5,10 +5,15 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
         python: ['3.11', '3.13']
@@ -17,5 +22,34 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+          cache: pip
       - run: python -m pip install . pytest pytest-asyncio
+      - run: python -m pytest -q
+
+  # The same tests with the Rust module, so that both searches give the same answers.
+  native:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    env:
+      TUKI_REQUIRE_NATIVE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Check the Rust code
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          cargo clippy --release --locked --manifest-path tuki_native/Cargo.toml -- -D warnings
+      - name: Build the module
+        shell: bash
+        run: |
+          python -m pip install . pytest pytest-asyncio maturin
+          maturin build --release --locked --manifest-path tuki_native/Cargo.toml --out native-wheels
+          python -m pip install --no-deps native-wheels/*.whl
       - run: python -m pytest -q
