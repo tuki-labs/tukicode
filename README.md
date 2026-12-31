@@ -22,6 +22,10 @@
 
 **TukiCode** is an open-source CLI coding agent built in Python & Rust. It runs locally with Ollama or in the cloud with OpenRouter, Gemini, and Anthropic. It features a fully asynchronous architecture designed for high performance and responsiveness.
 
+![TukiCode shows the exact change to a Python file and asks for permission before writing it](./media/tukicode-shows-changes-before-approval.png)
+
+![TukiCode fixes a bug and runs the tests, with their output in the Live Console](./media/tukicode-fixes-bug-and-runs-tests.png)
+
 ---
 
 ## What's New
@@ -99,7 +103,6 @@ tuki chat
 ```bash
 tuki config --setup     # Interactive wizard
 tuki config             # Show current configuration
-tuki config --model     # Change model only
 ```
 
 ### Recommended free models (via OpenRouter)

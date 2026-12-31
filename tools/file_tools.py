@@ -175,9 +175,12 @@ def preview_edit(tool_name: str, args: dict) -> Edit | None:
 def write_file(path: str, content: str, create_dirs: bool = True) -> ToolResult:
     try:
         edit = plan_write(path, content, create_dirs)
-        if create_dirs:
+        new_folders = [folder for folder in edit.path.parents if not folder.exists()] if create_dirs else []
+        if new_folders:
             edit.path.parent.mkdir(parents=True, exist_ok=True)
         result = edit.apply(complete=True)
+        if new_folders:
+            history.record_new_folders(new_folders)
     except (WorkspaceError, OSError) as e:
         return _failed("writing file", e)
     result.output = f"File '{edit.path}' successfully written."
@@ -208,6 +211,7 @@ def _entry(path: str) -> pathlib.Path:
     if not isinstance(path, str) or not path.strip():
         raise WorkspaceError("The path is empty. Nothing was deleted.")
     p = pathlib.Path(os.path.abspath(os.path.expanduser(path)))
+    p = p.parent.resolve() / p.name  # The same path that the other tools record.
     if not os.path.lexists(p):
         raise WorkspaceError(f"'{path}' does not exist.")
     return p

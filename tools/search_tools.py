@@ -122,9 +122,11 @@ def search_code(query: str, path: str, file_extensions: list = None, case_sensit
         return ToolResult(False, "", f"Path '{path}' does not exist.")
     extensions, context = _extensions(file_extensions), min(max(context_lines, 0), 10)
     if _native:
+        # In Rust, \\< and \\> are the limits of a word; in Python they are the characters themselves.
+        rust_query = re.sub(r"\\(.)", lambda m: m[1] if m[1] in "<>" else m[0], query, flags=re.DOTALL)
         try:
             results, notices = _native.search_code(
-                query, str(root), extensions, case_sensitive, context, MAX_MATCHES, sorted(IGNORED_DIRS),
+                rust_query, str(root), extensions, case_sensitive, context, MAX_MATCHES, sorted(IGNORED_DIRS),
                 MAX_LINE_LENGTH, MAX_FILE_SIZE, TIME_LIMIT)
             output = _format(results, notices)
             if not results and root.is_dir():

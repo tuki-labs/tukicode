@@ -26,6 +26,10 @@ class WorkspaceError(Exception):
     """A problem to report to the model. Nothing was written."""
 
 
+class FileInUse(WorkspaceError):
+    """Another program has the file open. The same action may work later."""
+
+
 def resolve(path: str) -> pathlib.Path:
     if not isinstance(path, str) or not path.strip():
         raise WorkspaceError("The path is empty.")
@@ -46,7 +50,10 @@ def is_link(path) -> bool:
 def decode(data: bytes) -> tuple[str, str]:
     """Return (text, encoding). The encoding can write the text back unchanged."""
     if data.startswith(codecs.BOM_UTF8):
-        return data.decode("utf-8-sig"), "utf-8-sig"
+        try:
+            return data.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError:
+            raise WorkspaceError("The file is not valid UTF-8 text.") from None
     for bom, name in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
         if data.startswith(bom):
             try:
@@ -188,8 +195,8 @@ def replace_file(path: pathlib.Path, expected: bytes, data: bytes):
             except PermissionError:
                 # On Windows, antivirus programs and editors hold files open for a moment.
                 if sys.platform != "win32" or attempt == 3:
-                    raise WorkspaceError(f"'{path}' is in use by another program. Nothing was written. "
-                                         "Close it and try again.") from None
+                    raise FileInUse(f"'{path}' is in use by another program. Nothing was written. "
+                                    "Close it and try again.") from None
                 time.sleep(0.1 * 2 ** attempt)
     finally:
         pathlib.Path(temporary).unlink(missing_ok=True)

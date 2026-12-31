@@ -174,6 +174,9 @@ class AgentLoop:
             self.display.show_thinking(thinking, visible=bool(thinking))
             tool_calls = response_message(response).get("tool_calls") or []
             parsed = parse_response({"message": {"content": text, "tool_calls": tool_calls}}, use_native=self._native)
+            if partial and not self._native and isinstance(parsed, FinalResponse):
+                # The cut may have been inside the opening of a call.
+                parsed = parse_response({"message": {"content": partial + text}}, use_native=False)
 
             if isinstance(parsed, FinalResponse):
                 self.display.show_thinking("", visible=False)

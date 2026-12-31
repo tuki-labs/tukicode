@@ -300,6 +300,9 @@ _FORMAT_DISK = re.compile(
     re.IGNORECASE | re.VERBOSE)
 
 _TOKEN = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
+# Commands end at these characters, except inside quotes.
+_PART = re.compile(r"""(?:"[^"]*"|'[^']*'|[^;&|\n()"']|["'])+""")
+_SHELLS = {"cmd", "powershell", "pwsh", "sh", "bash", "zsh", "dash", "wsl", "su", "eval", "iex", "invoke-expression"}
 _DELETE_COMMANDS = {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri"}
 _SYSTEM_FOLDERS = {"/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/sbin", "/system", "/usr", "/users",
                    "/var", "/applications", "/library", "c:/windows", "c:/users", "c:/program files",
@@ -309,13 +312,21 @@ _SYSTEM_FOLDERS = {"/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/s
 def recursive_delete_targets(command: str) -> list[str]:
     """Targets of the commands that delete folders with their contents."""
     targets = []
-    for part in re.split(r"[;&|\n]+", command):
-        tokens = [token.replace('"', "").replace("'", "") for token in _TOKEN.findall(part)]
+    for part in _PART.findall(command):
+        raw = _TOKEN.findall(part)
+        tokens = [token.replace('"', "").replace("'", "") for token in raw]
+        shell = False
         for index, token in enumerate(tokens):
-            name = re.split(r"[\\/]", token.lower())[-1].removesuffix(".exe")
+            name = re.split(r"[\\/]", token.lower().lstrip("{@"))[-1].removesuffix(".exe")
+            if shell and re.search(r"\s", token) and raw[index][0] in "\"'":
+                # The quoted text is a script for that shell.
+                targets += recursive_delete_targets(raw[index][1:-1].replace('\\"', '"'))
+                continue
+            shell = shell or name in _SHELLS
             if name not in _DELETE_COMMANDS:
                 continue
-            rest = tokens[index + 1:]
+            rest = [t if "{" in t else t.rstrip("}") for t in tokens[index + 1:]]
+            rest = [t for t in rest if t]
             dos = [t for t in rest if re.fullmatch(r"(?:/[a-z](?::\w+)?)+", t, re.IGNORECASE)] \
                 if name in ("rmdir", "rd", "del", "erase") else []
             flags = dos + [t for t in rest if t.startswith("-")]

@@ -81,6 +81,9 @@ def test_terminal_codes_are_removed(raw, clean):
 @pytest.mark.parametrize("command", [
     "rm -rf /", "sudo rm -fr /*", "rm -r -f ~", "cd x && rm -rf $HOME", "rmdir /s /q c:\\", "rd /q /s C:\\Windows",
     "del /s /q c:\\*", "Remove-Item c:\\ -Recurse -Force", "rm -rf ../../../../../../../../../../../../..", "rd /s /q d:\\", "rm -rf d:/x/..", "rm -rf ..", "rm -rf .",
+    'bash -c "rm -rf /"', "sh -c 'cd x; rm -rf /'", 'cmd /c "rd /s /q c:\\"', "(rm -rf /)", "$(rm -rf /)", "{ rm -rf /; }",
+    'powershell -NoProfile -Command "Remove-Item -Recurse -Force C:\\"', 'pwsh -c "& {Remove-Item C:\\ -Recurse}"',
+    "powershell -Command \"Remove-Item -Recurse 'C:\\Program Files (x86)'\"", 'rm -rf "C:\\Program Files (x86)"', "rm -rf ${HOME}",
 ])
 def test_deleting_the_system_is_blocked(command):
     from tools.shell_tools import is_blocked
@@ -89,10 +92,20 @@ def test_deleting_the_system_is_blocked(command):
 
 @pytest.mark.parametrize("command", [
     "rmdir /s /q build", "rm -rf /tmp/build", "rm -rf node_modules dist", "rm -rf ./out/*", "rm -rf *", "rm notes.txt", "del /q a.txt",
+    'git commit -m "rm -rf /"', 'bash -c "rm -rf build"', 'powershell -Command "Remove-Item -Recurse dist"',
 ])
 def test_deleting_project_folders_is_allowed(command):
     from tools.shell_tools import is_blocked
     assert not is_blocked(command)
+
+
+@pytest.mark.parametrize("command,target", [
+    ('powershell -NoProfile -Command "Remove-Item -Recurse -Force src"', "src"), ('bash -c "rm -rf src"', "src"),
+    ("if exist src (rd /s /q src)", "src"), ('powershell "& {ri -r src}"', "src"),
+])
+def test_deleting_a_folder_through_another_shell_is_noticed(command, target):
+    from tools.shell_tools import recursive_delete_targets
+    assert recursive_delete_targets(command) == [target]
 
 
 def test_large_output_keeps_its_end(tmp_path):

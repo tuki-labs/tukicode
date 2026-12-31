@@ -216,3 +216,27 @@ def test_startup_outage_keeps_valid_config_and_does_not_open_broken_chat(tmp_pat
     assert "Your configuration was kept" in " ".join(result.output.split())
     ui.assert_not_called()
     assert (tmp_path / "tukicode.toml").read_bytes() == before
+
+
+def test_a_model_given_for_one_session_is_saved_when_chosen_in_the_setup(tmp_path, monkeypatch):
+    import config
+    from agent.onboarding import configured_copy
+    monkeypatch.setattr(config, "get_app_dir", lambda: tmp_path)
+    settings = config.Config()
+    settings.override("model", "name", "x/new")
+    config.save_config(configured_copy(settings, "openrouter", "x/new", "key"))
+    monkeypatch.setattr(config, "_config_instance", None)
+    assert config.load_config().model.name == "x/new"
+
+
+def test_an_unknown_session_is_reported(tmp_path, monkeypatch):
+    settings = config.Config(setup_completed=True)
+    settings.model.provider = "ollama"
+    for module in (config, tuki):
+        monkeypatch.setattr(module, "get_app_dir", lambda: tmp_path)
+    config.save_config(settings)
+    monkeypatch.setattr(config, "_config_instance", settings)
+    monkeypatch.setattr(TukiController, "switch_model", lambda *_, **__: None)
+    monkeypatch.setattr("agent.loop.AgentLoop.load_history", lambda *_: False)
+    result = CliRunner().invoke(tuki.app, ["chat", "999"])
+    assert result.exit_code == 1 and "999 not found" in result.output

@@ -19,6 +19,17 @@ def estimate_tokens(text: str) -> int:
     return wide + int((len(text) - wide) / characters_per_token)
 
 
+def encodable(value):
+    """Replace what UTF-8 cannot store, such as parts of old file names. One would make every request fail."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, list):
+        return [encodable(item) for item in value]
+    if isinstance(value, dict):
+        return {encodable(key): encodable(item) for key, item in value.items()}
+    return value
+
+
 def message_tokens(message: Dict[str, Any]) -> int:
     """Estimate a whole message: tool calls can be much larger than its text."""
     total = estimate_tokens(message.get("content") or "")
@@ -109,6 +120,7 @@ class ConversationContext:
     def add_message(self, role: str, content: str, **kwargs):
         msg = {"role": role, "content": content}
         msg.update(kwargs)
+        msg = encodable(msg)
         self.messages.append(msg)
         self.token_count += message_tokens(msg)
 
@@ -125,7 +137,7 @@ class ConversationContext:
 
     def set_system_prompt(self, content: str):
         """Install or replace the leading system prompt, keeping the conversation."""
-        system = {"role": "system", "content": content}
+        system = {"role": "system", "content": encodable(content)}
         if self.messages and self.messages[0]["role"] == "system":
             self.messages[0] = system
         else:

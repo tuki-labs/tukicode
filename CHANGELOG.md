@@ -18,6 +18,8 @@
   says what is done and what is missing.
 - Count tool calls, tool definitions and the reply against the context window.
   Shorten old results before summarising, and lose nothing if the summary fails.
+- Use Claude with any `max_tokens`: plans and summaries failed above about 21,000.
+- File names that are not valid UTF-8 no longer make every request fail.
 - Stop during silent requests, planning and commands.
 - Replace default models that providers retired. Add `max_steps`.
 
@@ -28,6 +30,7 @@
 - Write files completely or not at all. Refuse to overwrite changes that the agent
   has not read. Keep encodings and line endings.
 - Report new syntax errors in Python, JSON and TOML files to the model.
+- Notice deletions inside `powershell -Command`, `bash -c`, `cmd /c` and parentheses.
 - Delete links instead of what they point to. Block commands that delete a drive,
   the home folder, the project or the folders that contain it.
 - Keep the end of long command output, and end every process a command started.
