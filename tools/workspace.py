@@ -26,8 +26,8 @@ class WorkspaceError(Exception):
     """A problem to report to the model. Nothing was written."""
 
 
-class FileInUse(WorkspaceError):
-    """Another program has the file open. The same action may work later."""
+class NotNow(WorkspaceError):
+    """The file is in use or read-only. The same action may work later."""
 
 
 def resolve(path: str) -> pathlib.Path:
@@ -174,7 +174,7 @@ def write_new(path: pathlib.Path, data: bytes):
 def replace_file(path: pathlib.Path, expected: bytes, data: bytes):
     """Replace a file so that an interruption leaves either the old or the new version."""
     if not os.access(path, os.W_OK):
-        raise WorkspaceError(f"'{path}' is read-only. Nothing was written.")
+        raise NotNow(f"'{path}' is read-only. Nothing was written.")
     info = path.stat()
     if info.st_nlink > 1:
         _check_unchanged(path, expected)
@@ -195,8 +195,8 @@ def replace_file(path: pathlib.Path, expected: bytes, data: bytes):
             except PermissionError:
                 # On Windows, antivirus programs and editors hold files open for a moment.
                 if sys.platform != "win32" or attempt == 3:
-                    raise FileInUse(f"'{path}' is in use by another program. Nothing was written. "
-                                    "Close it and try again.") from None
+                    raise NotNow(f"'{path}' is in use by another program. Nothing was written. "
+                                 "Close it and try again.") from None
                 time.sleep(0.1 * 2 ** attempt)
     finally:
         pathlib.Path(temporary).unlink(missing_ok=True)

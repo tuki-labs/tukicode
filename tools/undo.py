@@ -8,7 +8,7 @@ import pathlib
 import threading
 from dataclasses import dataclass, field
 
-from .workspace import FileInUse, WorkspaceError, is_link, ledger, replace_file, write_new
+from .workspace import NotNow, WorkspaceError, is_link, ledger, replace_file, write_new
 
 MAX_REQUESTS = 20
 MAX_BYTES = 50_000_000
@@ -29,6 +29,7 @@ class _Request:
     folders: list[pathlib.Path] = field(default_factory=list)  # Deleted, parents first.
     new_folders: list[pathlib.Path] = field(default_factory=list)  # Created for a file.
     attempts: int = 0
+    earlier: bool = False  # The same request made other changes before, in the entry below.
     lost: list[str] = field(default_factory=list)  # Changes that could not be recorded.
 
     @property
@@ -40,11 +41,6 @@ class _Request:
         if change is None:
             self.files[path] = _Change(before, after, mode)
             return
-        if before != change.after:
-            # The user or a command changed it in between. Undoing must return to that version.
-            self.lost.append(f"{path}: it was also changed outside the file tools, so only what TukiCode "
-                             "did after that can be undone.")
-            change.before, change.mode = before, None
         change.after = after
         change.mode = change.mode or mode
 
@@ -55,7 +51,8 @@ class UndoReport:
     restored: list[str]
     removed: list[str]
     skipped: list[str]  # Each with its reason.
-    retry: bool = False  # Some files could not be written now; undoing again tries only those.
+    retry: bool = False  # Some files could not be written now; undoing again tries the rest.
+    earlier: bool = False  # Files were changed outside in between; undoing again goes back further.
 
 
 class ChangeHistory:
@@ -83,9 +80,26 @@ class ChangeHistory:
                 len(self._requests) > 1 and sum(r.size for r in self._requests) > MAX_BYTES):
             self._requests.pop(0)
 
+    def _group_for(self, contents: dict[pathlib.Path, bytes | None]) -> _Request:
+        """The entry for these contents, about to be changed.
+
+        If the user or a command changed one of them since the last recorded change, a new entry
+        starts here. Undoing it returns to that version, and undoing again goes back to the original.
+        A file deleted in between needs no entry of its own: there is nothing of the user to keep.
+        """
+        request = self._open()
+        outside = {path: data for path, data in contents.items()
+                   if data is not None and path in request.files and request.files[path].after != data}
+        if not outside:
+            return request
+        for path, data in outside.items():
+            request.files[path].after = data
+        self._current = _Request(request.text, earlier=True)
+        return self._open()
+
     def record(self, path: pathlib.Path, before: bytes | None, after: bytes | None, mode: int | None = None):
         with self._lock:
-            self._open().add(path, before, after, mode)
+            self._group_for({path: before}).add(path, before, after, mode)
             self._trim()
 
     def record_new_folders(self, folders: list[pathlib.Path]):
@@ -98,7 +112,7 @@ class ChangeHistory:
 
     def record_folder(self, contents: "FolderCopy"):
         with self._lock:
-            request = self._open()
+            request = self._group_for({path: data for path, (data, _) in contents.files.items()})
             request.folders += [f for f in contents.folders if f not in request.new_folders]
             for path, (data, mode) in contents.files.items():
                 request.add(path, data, None, mode)
@@ -113,21 +127,20 @@ class ChangeHistory:
             if request is self._current:
                 self._current = _Request("")
         report = UndoReport(request.text, [], [], list(request.lost))
-        failed = _Request(request.text, new_folders=request.new_folders, attempts=request.attempts + 1)
+        unfinished, temporary = {}, False
 
         def restore(changes):
+            nonlocal temporary
             for path, change in changes:
                 try:
                     self._restore(path, change)
                     (report.removed if change.before is None else report.restored).append(str(path))
                     ledger.forget(path)
-                except (FileExistsError, NotADirectoryError):
-                    report.skipped.append(f"{path}: something else is there now.")
-                except (OSError, FileInUse) as error:
-                    report.skipped.append(f"{path}: {error}")
-                    failed.files[path] = change
-                except WorkspaceError as error:
-                    report.skipped.append(f"{path}: {error}")
+                except (OSError, WorkspaceError) as error:
+                    blocked = isinstance(error, (FileExistsError, NotADirectoryError))
+                    report.skipped.append(f"{path}: {'something else is there now.' if blocked else error}")
+                    unfinished[path] = change
+                    temporary |= isinstance(error, (OSError, NotNow)) and not blocked
 
         # What is new goes first, because it can be in the place of something that was deleted.
         changes = [(path, change) for path, change in request.files.items() if change.before != change.after]
@@ -140,16 +153,18 @@ class ChangeHistory:
         for folder in request.folders:
             try:
                 folder.mkdir(parents=True, exist_ok=True)
-            except (FileExistsError, NotADirectoryError):
-                report.skipped.append(f"{folder}: something else is there now.")
             except OSError as error:
-                report.skipped.append(f"{folder}: {error}")
-                failed.folders.append(folder)
+                blocked = isinstance(error, (FileExistsError, NotADirectoryError))
+                report.skipped.append(f"{folder}: {'something else is there now.' if blocked else error}")
+                temporary |= not blocked
         restore([c for c in changes if c[1].before is not None])
-        if (failed.files or failed.folders) and failed.attempts < MAX_ATTEMPTS:
-            report.retry = True  # Its contents may exist nowhere else.
+        if temporary and request.attempts + 1 < MAX_ATTEMPTS:
+            # Keep all that is missing: its contents may exist nowhere else, and one file can block another.
+            request.files, request.lost, request.attempts = unfinished, [], request.attempts + 1
+            report.retry = True
             with self._lock:
-                self._requests.append(failed)
+                self._requests.append(request)
+        report.earlier = request.earlier and not report.retry
         return report
 
     @staticmethod
@@ -199,6 +214,11 @@ class FolderCopy:
                     self.files[here / name] = ((here / name).read_bytes(), info.st_mode)
         except OSError as error:
             self.problem = f"it could not be read completely ({error})"
+
+    def keep_deleted(self):
+        """Forget what still exists, after a deletion that was not complete."""
+        self.folders = [folder for folder in self.folders if not os.path.lexists(folder)]
+        self.files = {path: data for path, data in self.files.items() if not os.path.lexists(path)}
 
 
 history = ChangeHistory()

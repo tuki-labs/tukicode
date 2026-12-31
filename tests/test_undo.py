@@ -115,7 +115,86 @@ def test_edits_of_the_user_between_two_changes_are_kept(tmp_path, finish):
     ledger.delivered(read_file(str(file)).metadata)
     assert (patch_file(str(file), "two", "2") if finish == "edit" else delete_file(str(file))).success
     report = history.undo()
-    assert file.read_bytes() == b"1 two mine" and "outside the file tools" in report.skipped[0]
+    assert file.read_bytes() == b"1 two mine" and report.earlier and not report.skipped
+    assert not history.undo().earlier and file.read_bytes() == b"one two"
+
+
+def test_a_file_deleted_by_a_command_returns_to_its_first_version(tmp_path):
+    file = tmp_path / "a"
+    file.write_text("original")
+    history.begin("edit")
+    patch_file(str(file), "original", "v1")
+    file.unlink()
+    assert write_file(str(file), "v2").success
+    assert not history.undo().skipped and file.read_text() == "original"
+
+
+@pytest.mark.parametrize("deleted_is_folder", [True, False])
+def test_a_locked_replacement_does_not_lose_what_it_replaced(tmp_path, monkeypatch, deleted_is_folder):
+    item = tmp_path / "x"
+    if deleted_is_folder:
+        item.mkdir()
+    original = item / "a" if deleted_is_folder else item
+    original.write_text("precious")
+    history.begin("replace")
+    assert (delete_directory if deleted_is_folder else delete_file)(str(item)).success
+    assert write_file(str(item if deleted_is_folder else item / "a"), "new").success
+
+    def locked(self, *_, **__):
+        raise PermissionError("in use")
+    with monkeypatch.context() as patch:
+        patch.setattr("pathlib.Path.unlink", locked)
+        assert history.undo().retry
+    report = history.undo()
+    assert not report.skipped and not report.retry and original.read_text() == "precious"
+
+
+def test_a_read_only_file_can_be_undone_later(tmp_path):
+    file = tmp_path / "a"
+    file.write_text("old")
+    history.begin("edit")
+    patch_file(str(file), "old", "new")
+    file.chmod(0o444)
+    if os.access(file, os.W_OK):
+        pytest.skip("This user can write read-only files")
+    assert history.undo().retry
+    file.chmod(0o644)
+    assert history.undo().restored and file.read_text() == "old"
+
+
+def test_a_retry_keeps_folders_that_were_already_restored(tmp_path, monkeypatch):
+    from tools import undo
+    folder, file = tmp_path / "e", tmp_path / "k"
+    folder.mkdir()
+    file.write_text("old")
+    history.begin("edit")
+    patch_file(str(file), "old", "new")
+    delete_directory(str(folder))
+    write_file(str(folder / "x"), "x")
+    with monkeypatch.context() as patch:
+        patch.setattr(undo, "replace_file", lambda *_: (_ for _ in ()).throw(undo.NotNow("in use")))
+        assert history.undo().retry
+    assert not history.undo().skipped and folder.is_dir() and file.read_text() == "old"
+
+
+def test_a_folder_deleted_in_two_attempts_is_reported_correctly(tmp_path, monkeypatch):
+    import shutil
+    folder = tmp_path / "x"
+    folder.mkdir()
+    (folder / "a").write_text("a")
+    (folder / "b").write_text("b")
+
+    def partly(path, **_):
+        (folder / "a").unlink()
+        raise PermissionError("b is in use")
+    history.begin("delete")
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", partly)
+        assert not delete_directory(str(folder)).success
+    assert delete_directory(str(folder)).success
+    report = history.undo()
+    assert not report.skipped and not report.earlier
+    assert (folder / "a").read_text() == "a" and (folder / "b").read_text() == "b"
 
 
 def test_undo_can_be_repeated_when_a_file_was_in_use(tmp_path, monkeypatch):
@@ -128,7 +207,7 @@ def test_undo_can_be_repeated_when_a_file_was_in_use(tmp_path, monkeypatch):
     patch_file(str(file), "old", "new")
 
     def busy(*_):
-        raise undo.FileInUse("in use")
+        raise undo.NotNow("in use")
     with monkeypatch.context() as patch:
         patch.setattr(undo, "replace_file", busy)
         report = history.undo()
@@ -143,7 +222,7 @@ def test_a_file_that_never_becomes_free_does_not_block_older_requests(tmp_path, 
     file.write_text("old")
     history.begin("edit")
     patch_file(str(file), "old", "new")
-    monkeypatch.setattr(undo, "replace_file", lambda *_: (_ for _ in ()).throw(undo.FileInUse("in use")))
+    monkeypatch.setattr(undo, "replace_file", lambda *_: (_ for _ in ()).throw(undo.NotNow("in use")))
     assert [history.undo().retry for _ in range(undo.MAX_ATTEMPTS)][-1] is False and history.undo() is None
 
 

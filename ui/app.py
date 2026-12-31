@@ -464,6 +464,9 @@ class TukiApp(App):
                 text.append(f"  {title}: {len(paths) - 20} more\n", style="not bold cyan")
         if report.retry:
             text.append("Type /undo again to retry the files that could not be written.\n", style="not bold yellow")
+        if report.earlier:
+            text.append("A file was also changed outside TukiCode's file tools during this request, and is now in that "
+                        "version. Type /undo again to go back to the start of the request.\n", style="not bold yellow")
         text.append("Changes made by shell commands are not undone.", style="not bold dim")
         self.add_message("system", text)
         self.refresh_files()

@@ -84,6 +84,9 @@ def test_terminal_codes_are_removed(raw, clean):
     'bash -c "rm -rf /"', "sh -c 'cd x; rm -rf /'", 'cmd /c "rd /s /q c:\\"', "(rm -rf /)", "$(rm -rf /)", "{ rm -rf /; }",
     'powershell -NoProfile -Command "Remove-Item -Recurse -Force C:\\"', 'pwsh -c "& {Remove-Item C:\\ -Recurse}"',
     "powershell -Command \"Remove-Item -Recurse 'C:\\Program Files (x86)'\"", 'rm -rf "C:\\Program Files (x86)"', "rm -rf ${HOME}",
+    "# don't keep it\nrm -rf /\n# can't fail", 'bash -c "bash -c \\"rm -rf /\\""', "sh -lc 'rm -rf /'", "`rm -rf /`",
+    'powershell.exe -ExecutionPolicy Bypass -Command "rd -r C:\\Windows; ri -r C:\\"', 'cmd.exe /d /c "rd /s /q c:\\"',
+    "if exist src (rd /s /q src) else (rd /s /q c:\\)",
 ])
 def test_deleting_the_system_is_blocked(command):
     from tools.shell_tools import is_blocked
@@ -93,6 +96,9 @@ def test_deleting_the_system_is_blocked(command):
 @pytest.mark.parametrize("command", [
     "rmdir /s /q build", "rm -rf /tmp/build", "rm -rf node_modules dist", "rm -rf ./out/*", "rm -rf *", "rm notes.txt", "del /q a.txt",
     'git commit -m "rm -rf /"', 'bash -c "rm -rf build"', 'powershell -Command "Remove-Item -Recurse dist"',
+    "find . -type d -name __pycache__ -exec rm -rf {} \\;", "rm -rf dist \\\n  build", 'wsl grep "rm -rf /" a.sh',
+    'bash test.sh "rm -rf /"', 'git log --grep sh "rm -rf /"', "rm -rf ./(old)", r"rm -rf ../\(old\)",
+    'Remove-Item -Recurse (Join-Path $HOME "cache")', "git rm -r --cached .",
 ])
 def test_deleting_project_folders_is_allowed(command):
     from tools.shell_tools import is_blocked
@@ -101,11 +107,16 @@ def test_deleting_project_folders_is_allowed(command):
 
 @pytest.mark.parametrize("command,target", [
     ('powershell -NoProfile -Command "Remove-Item -Recurse -Force src"', "src"), ('bash -c "rm -rf src"', "src"),
-    ("if exist src (rd /s /q src)", "src"), ('powershell "& {ri -r src}"', "src"),
+    ("if exist src (rd /s /q src)", "src"),
+    ('Remove-Item -Path (Join-Path $PWD "src") -Recurse -Force', "(Join-Path $PWD src)"),
+    ("Remove-Item (Get-ChildItem build) -Recurse", "(Get-ChildItem build)"),
+    ("# don't\nRemove-Item -Recurse src\n# that's all", "src"), ("echo it's & rd /s /q src & echo it's", "src"),
+    ('git commit -m "fix 5\\" thing" && rm -rf src && echo "done"', "src"),
+    ("Get-ChildItem build | Remove-Item -Recurse", "(unknown)"), (r"rm -rf src/\(old\)", r"src/\(old\)"), ('powershell "& {ri -r src}"', "src"),
 ])
 def test_deleting_a_folder_through_another_shell_is_noticed(command, target):
     from tools.shell_tools import recursive_delete_targets
-    assert recursive_delete_targets(command) == [target]
+    assert set(recursive_delete_targets(command)) == {target}
 
 
 def test_large_output_keeps_its_end(tmp_path):

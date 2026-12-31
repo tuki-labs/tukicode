@@ -270,16 +270,18 @@ def delete_directory(path: str) -> ToolResult:
         function(item)
 
     copy = FolderCopy(p)
-    if copy.problem:
-        history.record_loss(f"{p}: {copy.problem}.")
-    else:
-        history.record_folder(copy)
     handler = {"onexc" if sys.version_info >= (3, 12) else "onerror": allow_and_retry}
     try:
         shutil.rmtree(p, **handler)
     except OSError as e:
         return ToolResult(False, "", f"Error deleting directory: {e}. Part of its contents may already be deleted.",
                           {"changed": True})
+    finally:
+        if copy.problem:
+            history.record_loss(f"{p}: {copy.problem}.")
+        else:
+            copy.keep_deleted()
+            history.record_folder(copy)
     return ToolResult(True, f"Directory '{p}' and all its contents have been deleted.", metadata={"changed": True})
 
 
