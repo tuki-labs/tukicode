@@ -46,7 +46,9 @@ class TukiController:
             return
         self._processing = True
         from tools.shell_tools import clear_stop
+        from tools.undo import history
         clear_stop()
+        history.begin(text)
         self.agent_loop._stop_requested = False
         self.display.should_stop = False
         try:
@@ -187,12 +189,26 @@ class TukiController:
 
     def new_session(self) -> bool:
         """Save the conversation and start another. Returns whether there was something to save."""
+        from tools.undo import history
         from tools.workspace import ledger
         saved = self.save_session()
         self.context.clear()
         self.session_id = None
         ledger.clear()
+        history.begin("")  # Earlier changes can still be undone.
         return saved
+
+    def undo(self):
+        """Undo the file changes of the latest request that has any, and tell the model."""
+        from agent.context import NOTE
+        from tools.undo import history
+        report = history.undo()
+        if report and (report.restored or report.removed):
+            lines = [f"- {p} (previous content restored)" for p in report.restored]
+            lines += [f"- {p} (removed, it was new)" for p in report.removed]
+            self.context.add_message("user", NOTE + "The user undid these file changes. Read the files again "
+                                     "before editing them:\n" + "\n".join(lines[:50]))
+        return report
 
     def save_setup(self, provider: str, model_name: str, api_key: str):
         from agent.onboarding import configured_copy
